@@ -10,6 +10,7 @@ process.once('loaded', () => {
     exitApp: async () => await ipc.invoke('exit'),
     exportNote: async (...params) => await ipc.invoke('exportNote', ...params),
     fileExists: async (...params) => await ipc.invoke('fileExists', ...params),
+    folderMenu: async (...params) => await ipc.invoke('folderMenu', ...params),
     gatherNotes: async (...params) => await ipc.invoke('gatherNotes', ...params),
     getNoteInfo: async (...params) => await ipc.invoke('getNoteInfo', ...params),
     getPathForFile: file => webUtils.getPathForFile(file),

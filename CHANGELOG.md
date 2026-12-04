@@ -1,5 +1,19 @@
 # txt-notes Changelog
 
+## 0.5.0 (12/04/2026)
+
+- Added support for md files, which now appear in the note list alongside txt notes and can be viewed and edited as plain text.
+- Added the ability to create md notes, from the context menu or by typing the extension when naming a note.
+- Added checklist editing to md notes, with clickable checkboxes, Cmd/Ctrl+Enter to check items, and automatic list continuation and indentation.
+- Added a choice of txt or md format when exporting a note.
+- Added the ability to save multiple notes folders and switch between them from the folder button.
+- Refreshed the look of the first-run folder picker screen.
+- Improved the appearance of light mode.
+- Fixed a bug where the window couldn't be dragged from the first-run folder picker screen.
+- Fixed small style bugs related to adding or renaming notes.
+- Updated Electron to v45.6.1.
+- Updated dependencies.
+
 ## 0.4.1 (11/08/2026)
 
 - Reorganized the note context menu for clarity.

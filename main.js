@@ -1,17 +1,22 @@
 const path = require('path')
 const fs = require('fs/promises')
-const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('fs')
+const { spawn } = require('child_process')
 const teddy = require('teddy')
-const { app, BrowserWindow, clipboard, dialog, ipcMain: ipc, nativeTheme, shell } = require('electron')
+const { app, BrowserWindow, clipboard, dialog, ipcMain: ipc, Menu, nativeTheme, shell } = require('electron')
 const windowStateKeeper = require('electron-window-state')
 const isDev = !app.isPackaged
 
 // tests run the app with their own settings directory
 const isTest = !!process.env.TXT_NOTES_USER_DATA
 
+// `npm run start-fresh` runs from source with throwaway settings, to see the app as a new user would
+const isFresh = isDev && process.argv.includes('--fresh')
+
 // keep development and test runs away from the installed app's settings
 if (isTest) {
   app.setPath('userData', process.env.TXT_NOTES_USER_DATA)
+} else if (isFresh) {
+  app.setPath('userData', path.join(app.getPath('temp'), `txt-notes-fresh-${process.pid}`))
 } else if (isDev) {
   app.setPath('userData', app.getPath('userData') + '-dev')
 }
@@ -37,9 +42,18 @@ const appTitle = isDev ? `${app.getName()} (dev)` : app.getName()
 // app settings, saved as json in the user data directory
 const settingsFile = path.join(app.getPath('userData'), 'config.json')
 let settings = {}
-try {
-  settings = JSON.parse(readFileSync(settingsFile, 'utf8'))
-} catch {} // no settings saved yet
+
+// resolves once every setting saved so far is on disk
+let settingsSaved = Promise.resolve()
+
+/**
+ * Check whether a file or folder exists
+ * @param {string} file - Path to check
+ * @returns {Promise<boolean>} - Whether it exists
+ */
+function pathExists (file) {
+  return fs.access(file).then(() => true, () => false)
+}
 
 /**
  * Save a setting to the settings file
@@ -48,13 +62,27 @@ try {
  */
 function saveSetting (key, value) {
   settings[key] = value
-  mkdirSync(path.dirname(settingsFile), { recursive: true })
-  writeFileSync(settingsFile, JSON.stringify(settings, null, '\t'))
+
+  // one write at a time, so overlapping saves can't corrupt the file
+  settingsSaved = settingsSaved.then(async () => {
+    await fs.mkdir(path.dirname(settingsFile), { recursive: true })
+    await fs.writeFile(settingsFile, JSON.stringify(settings, null, '\t'))
+  }).catch(console.error)
 }
 
 // light or dark mode, following the system unless the user picked one; the page follows along through prefers-color-scheme
 const appearances = ['system', 'light', 'dark']
-nativeTheme.themeSource = appearances.includes(settings.appearance) ? settings.appearance : 'system'
+
+/**
+ * Load saved settings and apply the ones needed before the window opens
+ */
+async function loadSettings () {
+  try {
+    settings = JSON.parse(await fs.readFile(settingsFile, 'utf8'))
+  } catch {} // no settings saved yet
+
+  nativeTheme.themeSource = appearances.includes(settings.appearance) ? settings.appearance : 'system'
+}
 
 /**
  * Change and remember the app's appearance
@@ -75,14 +103,15 @@ function windowBackground () {
   return nativeTheme.shouldUseDarkColors ? '#363636' : '#f3f3f3'
 }
 
-// directory picker template
-const dirPickerTemplate = readFileSync(path.join(__dirname, 'templates/firstLoad.html'), 'utf8')
+// template files by the name they're rendered under
+const templateFiles = {
+  dirPickerTemplate: 'firstLoad.html',
+  mainTemplate: 'noteViewer.html',
+  noteListTemplate: 'noteList.html'
+}
 
-// main note viewer template
-const mainTemplate = readFileSync(path.join(__dirname, 'templates/noteViewer.html'), 'utf8')
-
-// note list partial template
-const noteListTemplate = readFileSync(path.join(__dirname, 'templates/noteList.html'), 'utf8')
+// template contents, read the first time each is rendered
+const templates = {}
 
 // tell Teddy where templates are
 teddy.setTemplateRoot(path.join(__dirname, 'templates'))
@@ -95,15 +124,40 @@ let elementIsFile
 let elementIsFileList
 let elementIsPinned
 
-// auto reload window in dev mode, but not during tests where a restart would break the run
-if (!isTest) {
-  try {
-    require('electron-reloader')(module, { ignore: 'tmp' })
-  } catch {}
+// auto reload the page or app in dev mode when files change
+if (isDev && !isTest) {
+  watchForChanges('.')
+  watchForChanges('templates')
+}
+
+// waits to act on a change, since a single save can report several
+let changeTimer
+
+/**
+ * Reload or restart the app when a file in a folder changes
+ * @param {string} folder - Folder to watch, relative to the app
+ */
+async function watchForChanges (folder) {
+  for await (const { filename } of fs.watch(path.join(__dirname, folder))) {
+    const restart = ['main.js', 'menu.js', 'preload.js'].includes(filename) || (folder === 'templates' && filename?.endsWith('.html'))
+
+    if (restart || ['renderer.js', 'renderer.css'].includes(filename)) {
+      clearTimeout(changeTimer)
+      changeTimer = setTimeout(() => restart ? restartApp() : mainWindow?.webContents.reloadIgnoringCache(), 100)
+    }
+  }
+}
+
+// start a new copy of the app and close this one, without app.relaunch since it discards the new copy's console output
+function restartApp () {
+  app.releaseSingleInstanceLock()
+  spawn(process.execPath, process.argv.slice(1), { detached: true, stdio: 'inherit' }).unref()
+  app.exit()
 }
 
 // handle app exit
-ipc.handle('exit', () => {
+ipc.handle('exit', async () => {
+  await settingsSaved
   app.exit()
 })
 
@@ -113,8 +167,8 @@ ipc.handle('exit', () => {
 
 // handle getting settings values
 ipc.handle('storeGet', async (event, key) => {
-  // on a request for baseDir in dev mode return the tmp directory
-  if (isDev && key === 'baseDir') {
+  // in dev mode notes default to the tmp directory, unless starting fresh
+  if (isDev && !isFresh && key === 'baseDir' && !settings.baseDir) {
     await fs.mkdir('./tmp', { recursive: true })
     return './tmp'
   }
@@ -142,9 +196,9 @@ ipc.handle('gatherNotes', async (event, baseDir) => {
   }
 
   const cachedMap = notesCache.get(baseDir) || new Map()
-  const txtFileNames = (await fs.readdir(baseDir)).filter(fileName => path.extname(fileName) === '.txt')
+  const txtFileNames = (await fs.readdir(baseDir)).filter(fileName => ['.txt', '.md'].includes(path.extname(fileName)))
 
-  // read all txt files in chosen directory in parallel
+  // read all txt and md files in chosen directory in parallel
   const results = await Promise.all(txtFileNames.map(async fileName => {
     const filePath = path.join(baseDir, fileName)
     const stats = await fs.stat(filePath)
@@ -232,7 +286,7 @@ ipc.handle('importNote', async (event, baseDir, filePath) => {
 
   // number the copy if a note with that name already exists
   let fileName = base
-  for (let i = 2; existsSync(path.join(baseDir, fileName)); i++) {
+  for (let i = 2; await pathExists(path.join(baseDir, fileName)); i++) {
     fileName = `${name} (${i})${ext}`
   }
 
@@ -249,7 +303,10 @@ ipc.handle('showInFolder', (event, baseDir, fileName) => {
 ipc.handle('exportNote', async (event, baseDir, fileName) => {
   const result = await dialog.showSaveDialog(mainWindow, {
     defaultPath: path.join(app.getPath('documents'), fileName),
-    filters: [{ name: 'Text', extensions: ['txt'] }]
+    filters: [
+      { name: 'Text', extensions: ['txt'] },
+      { name: 'Markdown', extensions: ['md'] }
+    ].sort(filter => filter.extensions.includes(path.extname(fileName).slice(1)) ? -1 : 0) // the note's own format first
   })
 
   if (!result.canceled && result.filePath) {
@@ -267,7 +324,7 @@ ipc.on('storeSet', (event, key, value) => saveSetting(key, value))
 
 // handle checking if a file exists
 ipc.handle('fileExists', async (event, file) => {
-  return existsSync(file)
+  return pathExists(file)
 })
 
 // handle close confirmation dialog
@@ -333,15 +390,42 @@ ipc.handle('directoryPicker', async (event, fileName) => {
   return result
 })
 
+// pop up the saved notes folders under the folder button
+ipc.handle('folderMenu', async (event, folders, current, x, y) => {
+  const send = (...params) => () => mainWindow.webContents.send('ping', ...params)
+  const available = await Promise.all(folders.map(pathExists))
+  const names = folders.map(folder => path.basename(path.resolve(folder)))
+
+  // folders that share a name also show where they are
+  const label = folder => {
+    const name = names[folders.indexOf(folder)]
+    return names.filter(other => other === name).length > 1 ? `${name} — ${path.dirname(path.resolve(folder))}` : name
+  }
+
+  const others = folders.filter(folder => folder !== current)
+
+  Menu.buildFromTemplate([
+    ...folders.map((folder, i) => ({
+      label: label(folder),
+      type: 'checkbox',
+      checked: folder === current,
+      enabled: available[i],
+      click: send('switchFolder', folder)
+    })),
+    { type: 'separator' },
+    { label: 'Add Folder…', click: send('addFolder') },
+    {
+      label: 'Remove from List',
+      visible: others.length > 0,
+      submenu: others.map(folder => ({ label: label(folder), click: send('removeFolder', folder) }))
+    }
+  ]).popup({ window: mainWindow, x, y })
+})
+
 // render templates on demand
 ipc.handle('renderTemplate', async (event, templateName, model) => {
-  if (templateName === 'dirPickerTemplate') {
-    return teddy.render(dirPickerTemplate)
-  } else if (templateName === 'mainTemplate') {
-    return teddy.render(mainTemplate, model)
-  } else if (templateName === 'noteListTemplate') {
-    return teddy.render(noteListTemplate, model)
-  }
+  templates[templateName] ??= await fs.readFile(path.join(__dirname, 'templates', templateFiles[templateName]), 'utf8')
+  return teddy.render(templates[templateName], model)
 })
 
 // byte order marks that identify a text file's encoding
@@ -529,6 +613,11 @@ async function createWindow () {
         visible: elementIsFileList || elementIsFile,
         click: () => mainWindow.webContents.send('ping', 'newFile')
       },
+      {
+        label: 'New Markdown File…',
+        visible: elementIsFileList || elementIsFile,
+        click: () => mainWindow.webContents.send('ping', 'newMarkdownFile')
+      },
       defaultActions.separator(),
       {
         label: elementIsPinned ? 'Unpin' : 'Pin',
@@ -576,7 +665,10 @@ async function createWindow () {
   })
 }
 
-app.on('ready', createWindow)
+app.on('ready', async () => {
+  await loadSettings()
+  createWindow()
+})
 
 // Quit when all windows are closed.
 app.on('window-all-closed', function () {
