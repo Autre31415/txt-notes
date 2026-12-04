@@ -1,6 +1,6 @@
 {
   "name": "txt-notes",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "A no frills note taking app that works with txt files.",
   "main": "main.js",
   "desktopName": "txt-notes.desktop",
@@ -10,20 +10,20 @@
     "electron-context-menu": "5.1.0",
     "electron-window-state": "5.0.3",
     "split-grid": "1.0.11",
-    "teddy": "2.3.3"
+    "teddy": "2.3.4"
   },
   "devDependencies": {
-    "@electron/asar": "4.3.1",
-    "@playwright/test": "1.65.0",
-    "electron": "45.2.3",
+    "@electron/asar": "4.3.4",
+    "@playwright/test": "1.65.2",
+    "electron": "45.6.1",
     "electron-builder": "26.18.0",
-    "electron-reloader": "1.2.3",
     "standard": "17.1.2",
-    "stylelint": "18.0.0",
-    "stylelint-config-standard": "41.0.0"
+    "stylelint": "18.2.0",
+    "stylelint-config-standard": "41.1.0"
   },
   "scripts": {
     "start": "electron .",
+    "start-fresh": "electron . --fresh",
     "build": "node build/build.js",
     "build-self": "node build/build.js self",
     "build-lin": "node build/build.js linux",

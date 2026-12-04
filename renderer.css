@@ -17,6 +17,8 @@
   --gutter: #1e1e1e;
   --divider: #454545;
   --highlight: #0f517b;
+  --edited: #f14c4c;
+  --scrollbar: #363636;
   --find-match: rgb(255 200 0 / 30%);
   --find-current: rgb(255 140 0 / 70%);
 }
@@ -27,8 +29,8 @@
 
     --background: #f3f3f3;
     --header: #dcdcdc;
-    --button: #c4c4c4;
-    --button-active: #a6a6a6;
+    --button: #f3f3f3;
+    --button-active: #c4c4c4;
     --icon: #333;
     --text: #1e1e1e;
     --muted: #777;
@@ -37,9 +39,11 @@
     --list-text: #333;
     --dimmed: #999;
     --editor: #fff;
-    --gutter: #dcdcdc;
+    --gutter: #fff;
     --divider: #ccc;
     --highlight: #c5dcf2;
+    --edited: #e51400;
+    --scrollbar: #c4c4c4;
     --find-match: rgb(255 200 0 / 40%);
     --find-current: rgb(255 140 0 / 60%);
   }
@@ -121,25 +125,6 @@ nav h1 {
   margin-left: 80px;
 }
 
-#chooseBaseDir {
-  color: var(--text);
-  text-align: center;
-  height: 200px;
-  width: 500px;
-  position: absolute;
-  top: calc(50% - 100px);
-  left: calc(50% - 250px);
-}
-
-#dirPicker {
-  color: var(--text);
-  border-radius: 20px;
-  background-color: var(--button);
-  border: solid 1px var(--text);
-  width: 400px;
-  height: 100px;
-}
-
 button:active {
   background-color: var(--button-active);
 }
@@ -160,8 +145,66 @@ button:active {
   --icon-image: url('data:image/svg+xml;utf8,<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><path fill="none" stroke="%23fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M13.31 9.92a5.5 5.5 0 1 1-.55-4.17M12.76 1.75v4h-4"/></svg>');
 }
 
-#changeBaseDir {
+#changeBaseDir,
+#dirPicker {
   --icon-image: url('data:image/svg+xml;utf8,<svg enable-background="new 0 0 510 510" viewBox="0 0 510 510" xmlns="http://www.w3.org/2000/svg"><path fill="%23fff" d="m204 51h-153c-28.05 0-51 22.95-51 51v306c0 28.05 22.95 51 51 51h408c28.05 0 51-22.95 51-51v-255c0-28.05-22.95-51-51-51h-204z"/></svg>');
+}
+
+/* first run screen, filling the window below the header */
+#chooseBaseDir {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: calc(100% - 35px);
+  padding: 20px;
+  color: var(--text);
+  text-align: center;
+  user-select: none;
+}
+
+#chooseBaseDir img {
+  width: 96px;
+  height: 96px;
+}
+
+#chooseBaseDir h1 {
+  font-size: 24px;
+  font-weight: normal;
+  margin: 16px 0 8px;
+}
+
+#chooseBaseDir p {
+  color: var(--muted);
+  font-size: 14px;
+  margin: 0 0 24px;
+}
+
+#dirPicker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--text);
+  background-color: var(--highlight);
+  border: none;
+  border-radius: 5px;
+  padding: 8px 16px;
+  font: inherit;
+  font-size: 14px;
+}
+
+#dirPicker:hover {
+  filter: brightness(1.15);
+}
+
+#dirPicker::before {
+  content: '';
+  width: 15px;
+  height: 15px;
+  background-color: currentcolor;
+  mask: var(--icon-image) center / contain no-repeat;
 }
 
 #searchBox {
@@ -276,6 +319,43 @@ button:active {
   background-color: var(--find-current);
 }
 
+#fileEditor.overCheckbox {
+  cursor: pointer;
+}
+
+/* drawn over the editor, covering the text of checklist item boxes and dimming finished items */
+#listMarks {
+  position: relative;
+  color: transparent;
+  pointer-events: none;
+}
+
+#listMarks .checkedItem {
+  background-color: rgb(from var(--editor) r g b / 55%);
+}
+
+#listMarks .checkbox {
+  position: relative;
+  background-color: var(--editor);
+}
+
+#listMarks .checkbox::before {
+  content: '';
+  position: absolute;
+  top: calc(50% - 6px);
+  left: calc(50% - 6px);
+  box-sizing: border-box;
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid var(--muted);
+  border-radius: 3px;
+}
+
+#listMarks .checkbox.done::before {
+  border-color: var(--muted);
+  background: var(--muted) url('data:image/svg+xml;utf8,<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><path d="m3.5 8.5 3 3 6-6.5" fill="none" stroke="%23fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>') center / 10px no-repeat;
+}
+
 #findBar {
   position: absolute;
   top: 24px; /* below the last modified date */
@@ -370,7 +450,7 @@ ul li[data-pinned] {
   padding-right: 20px;
 }
 
-ul li[data-pinned]::after {
+ul li[data-pinned]::before {
   content: '';
   position: absolute;
   right: 6px;
@@ -381,13 +461,34 @@ ul li[data-pinned]::after {
   mask: url('data:image/svg+xml;utf8,<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><g transform="rotate(45 8 8)" fill="%23fff" stroke="%23fff" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 1.5h5l-.5 5 2.5 3v1h-9v-1l2.5-3z"/><path stroke-width="1.5" d="M8 10.5v4.5"/></g></svg>') center / contain no-repeat;
 }
 
+/* markdown notes show their extension, since txt is the default */
+ul li[data-markdown]::after {
+  content: '.md';
+  color: var(--muted);
+}
+
+/* and keep it beside the name while it's being typed, with the input's border evenly inset
+   so the typed name lines up with the names around it */
+ul li:has(> .fileNameEdit) {
+  display: flex;
+  align-items: center;
+  padding-left: 4px;
+  padding-right: 4px;
+}
+
+/* leaving room for the pin */
+ul li[data-pinned]:has(> .fileNameEdit) {
+  padding-right: 20px;
+}
+
 /* separate pinned notes from the rest */
 ul li[data-pinned] + li:not([data-pinned]) {
   border-top: 1px solid var(--divider);
 }
 
 .fileNameEdit {
-  width: calc(100% - 2px);
+  flex: 1;
+  min-width: 0;
   background-color: var(--input);
   color: var(--text);
   outline: none;
@@ -401,7 +502,7 @@ ul li[data-pinned] + li:not([data-pinned]) {
 }
 
 .edited {
-  color: red;
+  color: var(--edited);
   font-weight: bold;
 }
 
@@ -426,7 +527,7 @@ input:valid {
 }
 
 ::-webkit-scrollbar-thumb {
-  background-color: var(--background);
+  background-color: var(--scrollbar);
 }
 
 #printArea {

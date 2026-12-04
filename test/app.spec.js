@@ -11,8 +11,9 @@ let notesDir
 /**
  * Launch the app against a fresh notes directory
  * @param {object} notes - Note contents keyed by file name, newest first
+ * @param {object} [settings] - Saved app settings to start with
  */
-async function launch (notes) {
+async function launch (notes, settings) {
   // the app reads notes from ./tmp in dev mode, so run it from a temp directory
   dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'txt-notes-')))
   notesDir = path.join(dir, 'tmp')
@@ -25,6 +26,11 @@ async function launch (notes) {
     fs.writeFileSync(path.join(notesDir, fileName), content)
     fs.utimesSync(path.join(notesDir, fileName), time, time)
     time -= 60
+  }
+
+  if (settings) {
+    fs.mkdirSync(path.join(dir, 'userData'))
+    fs.writeFileSync(path.join(dir, 'userData', 'config.json'), JSON.stringify(settings))
   }
 
   await start()
@@ -41,7 +47,7 @@ async function start () {
     env: { ...process.env, TXT_NOTES_USER_DATA: path.join(dir, 'userData') }
   })
   page = await app.firstWindow()
-  await page.waitForSelector('#fileNames', { state: 'attached' })
+  await page.waitForSelector('#fileNames, #dirPicker', { state: 'attached' })
 }
 
 /**
@@ -164,6 +170,84 @@ test('renames notes, allowing case changes but not duplicates', async () => {
   await page.keyboard.press('Enter')
   await expect(note('Alpha')).toBeVisible()
   expect(fs.readdirSync(notesDir)).toContain('Alpha.txt')
+})
+
+test('lists markdown notes alongside text notes', async () => {
+  await launch({ 'todo.txt': 'plain', 'ideas.md': '# ideas' })
+  const extension = name => note(name).evaluate(el => window.getComputedStyle(el, '::after').content)
+  const input = page.locator('.fileNameEdit')
+
+  expect(await extension('ideas')).toBe('".md"')
+  expect(await extension('todo')).toBe('none')
+
+  // a markdown note can share a name with a text note
+  await contextMenu('ideas', 'renameFile')
+  await input.fill('todo')
+  expect(await input.evaluate(el => el.validationMessage)).toBe('')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('li[data-file="todo.md"][data-markdown]')).toBeVisible()
+  expect(fs.readdirSync(notesDir).sort()).toEqual(['todo.md', 'todo.txt'])
+  await expect(page.locator('#fileEditor')).toHaveValue('# ideas')
+
+  // new markdown notes come from the context menu, or from typing the extension
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('ping', 'newMarkdownFile'))
+  await input.fill('plans')
+  await input.press('Enter')
+  await page.click('#addFile')
+  await input.fill('list.md')
+  await input.press('Enter')
+  await expect(page.locator('li[data-file="list.md"][data-markdown]')).toBeVisible()
+  expect(fs.readdirSync(notesDir).sort()).toEqual(['list.md', 'plans.md', 'todo.md', 'todo.txt'])
+})
+
+test('edits lists and checklists in markdown notes', async () => {
+  await launch({ 'checklist.md': '- [ ] milk' })
+  const editor = page.locator('#fileEditor')
+  await note('checklist').click()
+  await editor.focus()
+  await editor.evaluate(el => el.setSelectionRange(el.value.length, el.value.length))
+
+  // enter adds an unchecked item, and enter on an empty item ends the list
+  await page.keyboard.press('Enter')
+  await page.keyboard.type('eggs')
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('Enter')
+  await expect(editor).toHaveValue('- [ ] milk\n- [ ] eggs\n')
+
+  // the shortcut toggles the item at the cursor, and clicking a box toggles its item
+  await editor.evaluate(el => el.setSelectionRange(3, 3))
+  await page.keyboard.press('ControlOrMeta+Enter')
+  await expect(editor).toHaveValue('- [x] milk\n- [ ] eggs\n')
+  await page.locator('#listMarks .checkbox').nth(1).hover({ force: true })
+  await expect(editor).toHaveCSS('cursor', 'pointer')
+  await page.locator('#listMarks .checkbox').nth(1).click({ force: true })
+  await expect(editor).toHaveValue('- [x] milk\n- [x] eggs\n')
+  await expect(page.locator('#listMarks .checkbox.done')).toHaveCount(2)
+
+  // clicking a box left the cursor where it was, and tab and shift tab indent and outdent items
+  await expect(editor).toHaveJSProperty('selectionStart', 3)
+  await editor.evaluate(el => el.setSelectionRange(el.value.indexOf('eggs'), el.value.indexOf('eggs')))
+  await page.keyboard.press('Tab')
+  await expect(editor).toHaveValue('- [x] milk\n  - [x] eggs\n')
+  await page.keyboard.press('Shift+Tab')
+  await expect(editor).toHaveValue('- [x] milk\n- [x] eggs\n')
+
+  // and it's all undoable like typing
+  await page.keyboard.press('ControlOrMeta+z')
+  await expect(editor).toHaveValue('- [x] milk\n  - [x] eggs\n')
+
+  // a double click on a box toggles it twice and leaves the next click working
+  const box = page.locator('#listMarks .checkbox').first()
+  await box.dblclick({ force: true })
+  await expect(editor).toHaveValue('- [x] milk\n  - [x] eggs\n')
+  await box.click({ force: true })
+  await expect(editor).toHaveValue('- [ ] milk\n  - [x] eggs\n')
+
+  // typing a box adds the space it needs
+  await editor.evaluate(el => el.setSelectionRange(el.value.length, el.value.length))
+  await page.keyboard.type('- [ ]bread')
+  await expect(editor).toHaveValue('- [ ] milk\n  - [x] eggs\n- [ ] bread')
+  await expect(page.locator('#listMarks .checkbox')).toHaveCount(3)
 })
 
 test('deletes the selected note', async () => {
@@ -303,6 +387,11 @@ test('pins notes to the top of the list', async () => {
   await contextMenu('oldest', 'togglePin')
   await expect(list).toHaveText(['oldest', 'newer', 'older'])
 
+  // new notes are named where they'll appear, below pinned ones
+  await page.click('#addFile')
+  await expect(list.nth(1).locator('.fileNameEdit')).toBeVisible()
+  await page.keyboard.press('Escape')
+
   // saved notes move up to just below pinned ones
   await note('older').click()
   await page.locator('#fileEditor').fill('edited')
@@ -387,14 +476,18 @@ test('checks GitHub for a newer release', async () => {
 
 test('exports a note under a new name', async () => {
   await launch({ 'note.txt': 'exported text' })
-  const exported = path.join(dir, 'renamed copy.txt')
+  const exported = path.join(dir, 'renamed copy.md')
   await app.evaluate(({ dialog }, filePath) => {
-    dialog.showSaveDialog = async () => ({ canceled: false, filePath })
+    dialog.showSaveDialog = async (window, options) => {
+      globalThis.exportFormats = options.filters.flatMap(filter => filter.extensions)
+      return { canceled: false, filePath }
+    }
   }, exported)
 
   await contextMenu('note', 'exportNote')
   // the file exists before the copy finishes, and Windows locks it until then
   await expect(() => expect(fs.readFileSync(exported, 'utf8')).toBe('exported text')).toPass()
+  expect(await app.evaluate(() => globalThis.exportFormats)).toEqual(['txt', 'md'])
 })
 
 test('keeps both panes on screen in small windows', async () => {
@@ -425,6 +518,72 @@ test('keeps both panes on screen in small windows', async () => {
   // the chosen width comes back once there's room for it
   await resize([1000, 600])
   await expect.poll(() => width('#txtFileList')).toBe(chosen)
+})
+
+test('finishes saving settings before quitting', async () => {
+  await launch({ 'note.txt': '' })
+  const settingsFile = path.join(dir, 'userData', 'config.json')
+  const closed = new Promise(resolve => app.once('close', resolve))
+
+  page.evaluate(() => {
+    for (let i = 1; i <= 100; i++) {
+      window.electron.storeSet('columnSize', `${i}px 2px 1fr`)
+    }
+    window.electron.exitApp()
+  }).catch(() => {}) // the page closes before this can answer
+
+  await closed
+  app = null
+  expect(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).columnSize).toBe('100px 2px 1fr')
+})
+
+test('switches between saved notes folders', async () => {
+  await launch({ 'first.txt': '' })
+  const other = path.join(dir, 'other')
+  fs.mkdirSync(other)
+  fs.writeFileSync(path.join(other, 'second.txt'), '')
+  await app.evaluate(({ dialog, Menu }, other) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [other] })
+    Menu.prototype.popup = function () { globalThis.folderMenu = this }
+  }, other)
+
+  // the folder menu can't be driven, so its items are clicked directly
+  const openMenu = async () => {
+    await page.click('#changeBaseDir')
+    return app.evaluate(() => globalThis.folderMenu.items.filter(item => item.visible).map(item => item.label))
+  }
+  const clickItem = (...indexes) => app.evaluate((_, indexes) => {
+    indexes.reduce((menu, i) => menu.items[i].submenu ?? menu.items[i], globalThis.folderMenu).click()
+  }, indexes)
+
+  await note('first').click()
+  expect(await openMenu()).toEqual(['tmp', '', 'Add Folder…'])
+  await clickItem(2)
+  await expect(note('second')).toBeVisible()
+  await expect(note('first')).toHaveCount(0)
+
+  // each folder reopens its last note
+  await note('second').click()
+  expect(await openMenu()).toEqual(['tmp', 'other', '', 'Add Folder…', 'Remove from List'])
+  await clickItem(0)
+  await expect(page.locator('nav h1')).toHaveText('first.txt')
+
+  await openMenu()
+  await clickItem(4, 0)
+  expect(await openMenu()).toEqual(['tmp', '', 'Add Folder…'])
+})
+
+test('asks for a notes folder when the saved one is missing', async () => {
+  await launch({ 'first.txt': '' }, { baseDir: path.join(os.tmpdir(), 'txt-notes-missing-folder') })
+  await app.evaluate(({ dialog }, notesDir) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [notesDir] })
+  }, notesDir)
+
+  // the header still moves the window
+  await expect(page.locator('header nav')).toHaveCSS('app-region', 'drag')
+
+  await page.click('#dirPicker')
+  await expect(note('first')).toBeVisible()
 })
 
 test('shows notes in the file browser', async () => {

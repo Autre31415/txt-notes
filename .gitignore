@@ -148,7 +148,7 @@ $RECYCLE.BIN/
 *.lnk
 
 # Temp directory
-tmp
+tmp*
 
 # Playwright output
 test-results

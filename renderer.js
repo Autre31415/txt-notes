@@ -37,6 +37,9 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
   let findCount
   let findHighlights
 
+  // checkboxes and dimming drawn over checklist items in markdown notes
+  let listMarks
+
   // start and end offsets of find matches in the open note, and which one is current
   let findMatches = []
   let findIndex = 0
@@ -72,9 +75,28 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
   // pull the baseDir from the store
   baseDir = await electron.storeGet('baseDir')
 
+  // notes folders to switch between, starting with the one in use
+  const folders = await electron.storeGet('folders') || []
+  if (baseDir && !folders.includes(baseDir)) {
+    folders.unshift(baseDir)
+  }
+
+  // last opened note in each notes folder
+  const lastFiles = await electron.storeGet('lastFiles') || {}
+
   // listen to events fired by the main process
-  electron.listen(async (event, message, fileName) => {
+  electron.listen(async (event, message, folder) => {
     switch (message) {
+      case 'switchFolder':
+        await switchFolder(folder)
+        break
+      case 'addFolder':
+        await baseDirHandler()
+        break
+      case 'removeFolder':
+        folders.splice(folders.indexOf(folder), 1)
+        electron.storeSet('folders', folders)
+        break
       case 'confirmClose':
         await confirmClose()
         break
@@ -114,6 +136,9 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
         break
       case 'newFile':
         addHandler()
+        break
+      case 'newMarkdownFile':
+        addHandler('.md')
         break
       case 'renameFile':
         // spin up a save confirmation if the file to be renamed has unsaved changed
@@ -159,13 +184,15 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     constructor (file) {
       this.element = file
       this.name = file.dataset.file
+      this.markdown = this.name.endsWith('.md') // markdown notes get the list editing features
       const note = txtFiles.get(this.name)
       this.content = note.content
       this.modifyDate = note.dateCode
       this.edited = false
 
       // save reference to newly selected file
-      electron.storeSet('lastFile', this.name)
+      lastFiles[baseDir] = this.name
+      electron.storeSet('lastFiles', lastFiles)
     }
 
     /**
@@ -245,10 +272,11 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
           break
 
         // change directory button
-        case 'changeBaseDir':
-          await clearSearch()
-          await baseDirHandler()
+        case 'changeBaseDir': {
+          const button = event.target.getBoundingClientRect()
+          await electron.folderMenu(folders, baseDir, Math.round(button.left), Math.round(button.bottom))
           break
+        }
 
         // find bar buttons
         case 'findPrevious':
@@ -372,6 +400,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     findInput = document.getElementById('findInput')
     findCount = document.getElementById('findCount')
     findHighlights = document.getElementById('findHighlights')
+    listMarks = document.getElementById('listMarks')
 
     listWidth = parseInt(await electron.storeGet('columnSize')) || 200
     fitColumns()
@@ -388,11 +417,9 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
       }
     })
 
-    const lastFile = await electron.storeGet('lastFile')
-
     // select last opened file before close if one exists
-    if (lastFile) {
-      selectFile(lastFile)
+    if (lastFiles[baseDir]) {
+      selectFile(lastFiles[baseDir])
     }
 
     // bind event listener to search input
@@ -412,6 +439,21 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     })
     fileViewer.addEventListener('scroll', () => {
       findHighlights.scrollTop = fileViewer.scrollTop
+      listMarks.scrollTop = fileViewer.scrollTop
+    })
+
+    // list editing in markdown notes
+    fileViewer.addEventListener('input', listInputHandler)
+    fileViewer.addEventListener('input', showListMarks)
+    fileViewer.addEventListener('keydown', listKeyHandler)
+    fileViewer.addEventListener('click', listClickHandler)
+    fileViewer.addEventListener('mousemove', event => fileViewer.classList.toggle('overCheckbox', !!checkboxAt(event)))
+
+    // clicking a box leaves the cursor and selection where they were
+    fileViewer.addEventListener('mousedown', event => {
+      if (checkboxAt(event)) {
+        event.preventDefault()
+      }
     })
   }
 
@@ -460,8 +502,9 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
 
   /**
    * Event handler for add file button or context menu item
+   * @param {string} extension - Extension of the new file, unless one is typed
    */
-  function addHandler () {
+  function addHandler (extension = '.txt') {
     // track if a file name input already exists and disable the button if so
     if (addingFile) {
       return
@@ -473,13 +516,14 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     // prevent files from being selected while a new one is being generated
     lockSelection = true
 
-    // create a form input, add it to the top of the file list, and give it focus
+    // create a form input where the new note will appear, at the top of the unpinned notes, and give it focus
     const lineItem = document.createElement('li')
     const newFileInput = document.createElement('input')
     newFileInput.setAttribute('type', 'text')
     newFileInput.classList.add('fileNameEdit')
+    lineItem.toggleAttribute('data-markdown', extension === '.md')
     lineItem.appendChild(newFileInput)
-    fileNameContainer.prepend(lineItem)
+    fileNameContainer.insertBefore(lineItem, fileNameContainer.querySelector('li:not([data-pinned])'))
     newFileInput.focus()
 
     // fade out the text of surrounding elements
@@ -492,7 +536,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     cancelNameEdit = escapeAdd
 
     // bind event listeners to the file name input
-    newFileInput.addEventListener('input', fileNameValidation)
+    newFileInput.addEventListener('input', event => fileNameValidation(event, extension))
     newFileInput.addEventListener('keyup', async event => {
       const key = event.key
 
@@ -507,14 +551,15 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
         event.preventDefault()
 
         // set the new file name based on user input
-        const newFileValue = newFileInput.value
-        const newFileName = newFileValue + '.txt'
+        const [newFileValue, newExtension] = typedFileName(newFileInput.value, extension)
+        const newFileName = newFileValue + newExtension
 
         // remove the input field and replace it with the file name
         newFileInput.remove()
         lineItem.classList.add('fileName')
         lineItem.textContent = newFileValue
         lineItem.dataset.file = newFileName
+        lineItem.toggleAttribute('data-markdown', newExtension === '.md')
 
         // create the new file
         await electron.addNote(baseDir, newFileName)
@@ -618,6 +663,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
       // populate text editor with file content
       fileViewer.value = currentFile.content
       updateFind()
+      showListMarks()
 
       // update window title
       await electron.updateTitle(currentFile.name)
@@ -650,6 +696,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     currentFile = null
     lastModified.innerHTML = ''
     fileViewer.value = ''
+    showListMarks()
 
     // reset the app title to the app name
     noteTitle.textContent = 'txt-notes'
@@ -768,6 +815,228 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     findCount.textContent = findMatches.length ? `${findIndex + 1} of ${findMatches.length}` : 'No results'
   }
 
+  // a checklist item: its indent and bullet, then the box with its mark
+  const checkboxPattern = /^(\s*[-*+] )\[([ xX])\](?= |$)/
+
+  // a list item: its indent and bullet, then the box if it's a checklist item
+  const listPattern = /^(\s*[-*+] )(\[[ xX]\] )?/
+
+  /**
+   * Find the line around a position in the open note
+   * @param {number} index - Position in the note
+   * @returns {Array} - Start and end positions of the line
+   */
+  function lineAt (index) {
+    const text = fileViewer.value
+    const end = text.indexOf('\n', index)
+    return [text.lastIndexOf('\n', index - 1) + 1, end === -1 ? text.length : end]
+  }
+
+  /**
+   * Whether a line of the open note is inside a fenced code block, where lists aren't lists
+   * @param {number} lineStart - Position of the start of the line
+   * @returns {boolean} - If the line is inside a code block
+   */
+  function inCodeBlock (lineStart) {
+    return (fileViewer.value.slice(0, lineStart).match(/^\s*(```|~~~)/gm) || []).length % 2 === 1
+  }
+
+  /**
+   * Replace part of the open note the way typing would, so it can be undone and counts as an edit
+   * @param {number} start - Start of the text to replace
+   * @param {number} end - End of the text to replace
+   * @param {string} text - Replacement text
+   */
+  function replaceText (start, end, text) {
+    fileViewer.setSelectionRange(start, end)
+    document.execCommand(text ? 'insertText' : 'delete', false, text)
+  }
+
+  /**
+   * Keyboard handling for lists in markdown notes
+   * @param {object} event - Keydown event
+   */
+  function listKeyHandler (event) {
+    if (!currentFile?.markdown || event.isComposing || event.altKey) {
+      return
+    }
+
+    const command = event.metaKey || event.ctrlKey
+
+    if (event.key === 'Enter' && command) {
+      event.preventDefault()
+      toggleCheckboxes(fileViewer.selectionStart, fileViewer.selectionEnd)
+    } else if (event.key === 'Enter' && !event.shiftKey) {
+      continueList(event)
+    } else if (event.key === 'Tab' && !command) {
+      indentList(event)
+    }
+  }
+
+  /**
+   * Start a new list item when pressing enter in a list, or end the list on an empty item
+   * @param {object} event - Keydown event
+   */
+  function continueList (event) {
+    const caret = fileViewer.selectionStart
+    const [lineStart, lineEnd] = lineAt(caret)
+    const match = listPattern.exec(fileViewer.value.slice(lineStart, caret))
+
+    if (caret !== fileViewer.selectionEnd || !match || inCodeBlock(lineStart)) {
+      return
+    }
+
+    event.preventDefault()
+
+    if (fileViewer.value.slice(lineStart, lineEnd).trim() === match[0].trim()) {
+      // an empty item ends the list
+      replaceText(lineStart, lineEnd, '')
+    } else {
+      // checklist items continue as unchecked ones
+      replaceText(caret, caret, '\n' + match[1] + (match[2] ? '[ ] ' : ''))
+    }
+  }
+
+  /**
+   * Check or uncheck the checklist items on the lines between two positions
+   * @param {number} start - Start of the selection
+   * @param {number} end - End of the selection
+   */
+  function toggleCheckboxes (start, end) {
+    const [blockStart] = lineAt(start)
+    const [, blockEnd] = lineAt(Math.max(end, start))
+    const lines = fileViewer.value.slice(blockStart, blockEnd).split('\n')
+    const marks = lines.map(line => checkboxPattern.exec(line)?.[2]).filter(Boolean)
+
+    if (!marks.length) {
+      return
+    }
+
+    // check them all, unless they're all checked already
+    const mark = marks.includes(' ') ? 'x' : ' '
+    replaceText(blockStart, blockEnd, lines.map(line => line.replace(checkboxPattern, `$1[${mark}]`)).join('\n'))
+
+    // checking doesn't change the text's length, so the selection stays put
+    fileViewer.setSelectionRange(start, end)
+  }
+
+  /**
+   * Find the checkbox under the mouse, since the boxes are drawn over the editor without taking the mouse
+   * @param {object} event - Mouse event
+   * @returns {object} - The box element, if there is one
+   */
+  function checkboxAt (event) {
+    return [...listMarks.querySelectorAll('.checkbox')].find(box => {
+      const { left, right, top, bottom } = box.getBoundingClientRect()
+      return event.clientX >= left && event.clientX <= right && event.clientY >= top && event.clientY <= bottom
+    })
+  }
+
+  /**
+   * Check or uncheck a checklist item when its box is clicked
+   * @param {object} event - Click event
+   */
+  function listClickHandler (event) {
+    const box = checkboxAt(event)
+
+    if (box) {
+      const { selectionStart, selectionEnd } = fileViewer
+      fileViewer.focus()
+      toggleCheckboxes(Number(box.dataset.index), Number(box.dataset.index))
+      fileViewer.setSelectionRange(selectionStart, selectionEnd)
+    }
+  }
+
+  /**
+   * Add the space a checklist item needs after its box, so typing straight on doesn't undo it
+   * @param {object} event - Input event
+   */
+  function listInputHandler (event) {
+    const caret = fileViewer.selectionStart
+    const [lineStart] = lineAt(caret)
+
+    if (currentFile?.markdown && event.data === ']' && /^\s*[-*+] \[[ xX]\]$/.test(fileViewer.value.slice(lineStart, caret)) &&
+      !/^ /.test(fileViewer.value.slice(caret)) && !inCodeBlock(lineStart)) {
+      replaceText(caret, caret, ' ')
+    }
+  }
+
+  /**
+   * Indent or outdent the list items on the selected lines with tab and shift tab
+   * @param {object} event - Keydown event
+   */
+  function indentList (event) {
+    const { selectionStart: start, selectionEnd: end } = fileViewer
+    const [blockStart] = lineAt(start)
+    const [, blockEnd] = lineAt(end)
+    const lines = fileViewer.value.slice(blockStart, blockEnd).split('\n')
+
+    // tab moves focus as usual outside of lists
+    if (!lines.some(line => listPattern.test(line))) {
+      return
+    }
+
+    event.preventDefault()
+    const indented = lines.map(line => !listPattern.test(line) ? line : event.shiftKey ? line.replace(/^( {1,2}|\t)/, '') : '  ' + line)
+    const firstShift = indented[0].length - lines[0].length
+    replaceText(blockStart, blockEnd, indented.join('\n'))
+
+    // keep the cursor or selection on the same text
+    const length = indented.join('\n').length - (blockEnd - blockStart)
+    fileViewer.setSelectionRange(Math.max(start + firstShift, blockStart), end + length)
+  }
+
+  /**
+   * Draw checkboxes over checklist items and dim the finished ones in markdown notes
+   */
+  function showListMarks () {
+    const text = fileViewer.value
+
+    listMarks.hidden = !currentFile?.markdown || !/^\s*[-*+] \[[ xX]\]/m.test(text)
+    if (listMarks.hidden) {
+      listMarks.replaceChildren()
+      return
+    }
+
+    const nodes = []
+    let plain = ''
+    let fenced = false
+    let lineStart = 0
+
+    for (const line of text.split('\n')) {
+      fenced = /^\s*(```|~~~)/.test(line) ? !fenced : fenced
+      const match = !fenced && checkboxPattern.exec(line)
+
+      if (match) {
+        const done = match[2] !== ' '
+        const box = document.createElement('span')
+        box.className = done ? 'checkbox done' : 'checkbox'
+        box.textContent = line.slice(match[1].length, match[0].length)
+        box.dataset.index = lineStart + match[1].length
+
+        // finished items are dimmed, apart from their box
+        const dim = part => {
+          const span = document.createElement('span')
+          span.className = 'checkedItem'
+          span.textContent = part
+          return span
+        }
+
+        nodes.push(plain, done ? dim(match[1]) : match[1], box, done ? dim(line.slice(match[0].length)) : line.slice(match[0].length))
+        plain = ''
+      } else {
+        plain += line
+      }
+      plain += '\n'
+      lineStart += line.length + 1
+    }
+
+    // the trailing space keeps a final empty line as tall as it is in the editor
+    nodes.push(plain.slice(0, -1) + ' ')
+    listMarks.replaceChildren(...nodes)
+    listMarks.scrollTop = fileViewer.scrollTop
+  }
+
   /**
    * Event handler for typing in main text editor
    * @param {object} event - Input event
@@ -821,7 +1090,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
   }
 
   /**
-   * Event handler for dropping txt files into the app to add them as notes
+   * Event handler for dropping txt and md files into the app to add them as notes
    * @param {object} event - Drop event
    */
   async function dropHandler (event) {
@@ -831,7 +1100,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     }
 
     event.preventDefault()
-    const files = [...event.dataTransfer.files].filter(file => file.name.endsWith('.txt'))
+    const files = [...event.dataTransfer.files].filter(file => /\.(txt|md)$/.test(file.name))
 
     // notes can only be added from the main view while no file name is being edited
     if (!fileNameContainer || lockSelection || !files.length) {
@@ -862,24 +1131,41 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     const result = await electron.directoryPicker()
 
     if (result.filePaths[0]) {
-      const selectedBaseDir = result.filePaths[0]
-
-      // spin up a save confirmation if a file is being edited
-      if (currentFile && currentFile.edited) {
-        const confirmation = await electron.confirmNavigateAway(currentFile.name)
-
-        if (confirmation.response === 0) { // yes
-          await saveFile()
-        } else if (confirmation.response === 2) { // cancel
-          return
-        }
-      }
-
-      electron.storeSet('baseDir', selectedBaseDir)
-      baseDir = selectedBaseDir
-
-      await initView()
+      await switchFolder(result.filePaths[0])
     }
+  }
+
+  /**
+   * Switch to a notes folder, adding it to the saved folders
+   * @param {string} folder - Path of the notes folder
+   */
+  async function switchFolder (folder) {
+    if (folder === baseDir && fileNameContainer) {
+      return
+    }
+
+    // spin up a save confirmation if a file is being edited
+    if (currentFile && currentFile.edited) {
+      const confirmation = await electron.confirmNavigateAway(currentFile.name)
+
+      if (confirmation.response === 0) { // yes
+        await saveFile()
+      } else if (confirmation.response === 2) { // cancel
+        return
+      }
+    }
+
+    if (!folders.includes(folder)) {
+      folders.push(folder)
+      electron.storeSet('folders', folders)
+    }
+
+    electron.storeSet('baseDir', folder)
+    baseDir = folder
+
+    // the new view starts with an empty search
+    searchFiles = []
+    await initView()
   }
 
   /**
@@ -960,6 +1246,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
         renamedNote.className = 'fileName'
         renamedNote.textContent = event.target.value
         renamedNote.dataset.file = newFileName
+        renamedNote.toggleAttribute('data-markdown', extension === '.md')
 
         // insert the renamed note
         if (pinned.has(newFileName)) {
@@ -995,7 +1282,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
      * @param {object} event - Input event
      */
     function renameValidation (event) {
-      fileNameValidation(event, oldName)
+      fileNameValidation(event, extension, oldName)
     }
 
     /**
@@ -1013,25 +1300,40 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
   }
 
   /**
+   * Split a typed note name from its extension, which can be typed to pick the note's type
+   * @param {string} value - Typed name
+   * @param {string} extension - Extension to use when none is typed
+   * @returns {Array} - The name and the extension
+   */
+  function typedFileName (value, extension) {
+    const typed = /\.(txt|md)$/i.exec(value)
+    return typed ? [value.slice(0, typed.index), typed[0].toLowerCase()] : [value, extension]
+  }
+
+  /**
    * Event handler for file name validation
    * @param {object} event - Key event
+   * @param {string} extension - Extension the file will have
    * @param {string} oldName - If renaming a file, the original name is valid
    */
-  function fileNameValidation (event, oldName) {
+  function fileNameValidation (event, extension = '.txt', oldName) {
     const input = event.target
     const lowerName = input.value.toLowerCase()
     let valid = true
 
+    // a new note's type can be picked by typing its extension
+    const [name, fileExtension] = oldName === undefined ? typedFileName(input.value, extension) : [input.value, extension]
+
     // ensure file name isn't blank
-    if (input.value.trim() === '') {
+    if (name.trim() === '') {
       input.setCustomValidity('Please enter a file name')
       valid = false
     }
 
-    // ensure name doesn't match another note, ignoring case because macOS and Windows are awkward about it
+    // ensure name doesn't match another note of the same type, ignoring case because macOS and Windows are awkward about it
     const isOwnName = oldName !== undefined && lowerName === oldName.toLowerCase()
 
-    if (!isOwnName && [...txtFiles.values()].some(note => note.name.toLowerCase() === lowerName)) {
+    if (!isOwnName && [...txtFiles.values()].some(note => note.fileName.toLowerCase() === (name + fileExtension).toLowerCase())) {
       input.setCustomValidity('This name matches another file')
       valid = false
     }
@@ -1266,6 +1568,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
             currentFile.element.classList.add('edited')
             updateLastModified()
             fileViewer.value = editedFileCache
+            showListMarks()
             break
           }
         }
@@ -1280,6 +1583,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
             currentFile.content = note.content
             currentFile.modifyDate = note.dateCode
             fileViewer.value = currentFile.content
+            showListMarks()
             currentFile.setElement(file)
             currentFile.element.classList.add('highlight')
             updateLastModified()
@@ -1338,7 +1642,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
    * @returns {array} - Names and pin states of the notes
    */
   function listModel (notes) {
-    return notes.map(note => ({ name: note.name, fileName: note.fileName, pinned: pinned.has(note.fileName) }))
+    return notes.map(note => ({ name: note.name, fileName: note.fileName, pinned: pinned.has(note.fileName), markdown: note.fileName.endsWith('.md') }))
   }
 
   /**
