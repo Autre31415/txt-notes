@@ -81,6 +81,7 @@
       }
     ],
     "category": "public.app-category.productivity",
+    "icon": "build/icon.icon",
     "artifactName": "${productName}-${version}-mac-${arch}.${ext}"
   },
   "win": {

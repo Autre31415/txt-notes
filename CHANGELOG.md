@@ -1,5 +1,11 @@
 # txt-notes Changelog
 
+## 0.5.1 (12/09/2026)
+
+- Added a sort button to order notes by date modified or name, in ascending or descending order.
+- Improved the look of the app icon in macOS.
+- Updated dependencies.
+
 ## 0.5.0 (12/04/2026)
 
 - Added support for md files, which now appear in the note list alongside txt notes and can be viewed and edited as plain text.
