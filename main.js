@@ -422,6 +422,24 @@ ipc.handle('folderMenu', async (event, folders, current, x, y) => {
   ]).popup({ window: mainWindow, x, y })
 })
 
+// pop up the note sort orders under the sort button
+ipc.handle('sortMenu', (event, current, x, y) => {
+  const item = (label, order) => ({
+    label,
+    type: 'radio',
+    checked: order === current,
+    click: () => mainWindow.webContents.send('ping', 'sortNotes', order)
+  })
+
+  Menu.buildFromTemplate([
+    item('Date Modified, Newest First', 'modifiedDesc'),
+    item('Date Modified, Oldest First', 'modifiedAsc'),
+    { type: 'separator' },
+    item('Name, A to Z', 'nameAsc'),
+    item('Name, Z to A', 'nameDesc')
+  ]).popup({ window: mainWindow, x, y })
+})
+
 // render templates on demand
 ipc.handle('renderTemplate', async (event, templateName, model) => {
   templates[templateName] ??= await fs.readFile(path.join(__dirname, 'templates', templateFiles[templateName]), 'utf8')

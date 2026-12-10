@@ -84,18 +84,29 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
   // last opened note in each notes folder
   const lastFiles = await electron.storeGet('lastFiles') || {}
 
+  // order of the note list, newest first unless changed from the sort button
+  let sortOrder = await electron.storeGet('sortOrder') || 'modifiedDesc'
+
+  // compares names the way people read them, so note2 comes before note10
+  const nameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+
   // listen to events fired by the main process
-  electron.listen(async (event, message, folder) => {
+  electron.listen(async (event, message, value) => {
     switch (message) {
       case 'switchFolder':
-        await switchFolder(folder)
+        await switchFolder(value)
         break
       case 'addFolder':
         await baseDirHandler()
         break
       case 'removeFolder':
-        folders.splice(folders.indexOf(folder), 1)
+        folders.splice(folders.indexOf(value), 1)
         electron.storeSet('folders', folders)
+        break
+      case 'sortNotes':
+        sortOrder = value
+        electron.storeSet('sortOrder', sortOrder)
+        await reloadFileList(searchInput.value ? searchFiles : Array.from(txtFiles.values()))
         break
       case 'confirmClose':
         await confirmClose()
@@ -270,6 +281,13 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
           await clearSearch()
           await refreshButtonHandler()
           break
+
+        // sort button
+        case 'sortButton': {
+          const button = event.target.getBoundingClientRect()
+          await electron.sortMenu(sortOrder, Math.round(button.left), Math.round(button.bottom))
+          break
+        }
 
         // change directory button
         case 'changeBaseDir': {
@@ -516,14 +534,14 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     // prevent files from being selected while a new one is being generated
     lockSelection = true
 
-    // create a form input where the new note will appear, at the top of the unpinned notes, and give it focus
+    // create the form input near where the note should appear when submitted
     const lineItem = document.createElement('li')
     const newFileInput = document.createElement('input')
     newFileInput.setAttribute('type', 'text')
     newFileInput.classList.add('fileNameEdit')
     lineItem.toggleAttribute('data-markdown', extension === '.md')
     lineItem.appendChild(newFileInput)
-    fileNameContainer.insertBefore(lineItem, fileNameContainer.querySelector('li:not([data-pinned])'))
+    fileNameContainer.insertBefore(lineItem, sortOrder === 'modifiedAsc' ? null : fileNameContainer.querySelector('li:not([data-pinned])'))
     newFileInput.focus()
 
     // fade out the text of surrounding elements
@@ -1252,7 +1270,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
         if (pinned.has(newFileName)) {
           renamedNote.setAttribute('data-pinned', '')
         }
-        moveToTop(renamedNote)
+        placeNote(renamedNote)
 
         main.removeEventListener('click', clickAwayRename)
         cancelNameEdit = null
@@ -1616,7 +1634,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     // write new file data
     await electron.updateNote(baseDir, currentFile.name, fileViewer.value)
 
-    moveToTop(currentFile.element)
+    placeNote(currentFile.element)
 
     // update last modified time in ui
     updateLastModified()
@@ -1627,13 +1645,17 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
   }
 
   /**
-   * Move a note to the top of the list, below any pinned notes unless it's pinned itself
+   * Move a note to its place in the list after it's saved or renamed
    * @param {object} element - Element representing the note
    */
-  function moveToTop (element) {
+  function placeNote (element) {
     element.remove()
-    const target = element.hasAttribute('data-pinned') ? fileNameContainer.firstChild : fileNameContainer.querySelector('li:not([data-pinned])')
-    fileNameContainer.insertBefore(element, target)
+    const note = txtFiles.get(element.dataset.file)
+    const next = [...fileNameContainer.querySelectorAll('li[data-file]')].find(other => {
+      const otherNote = txtFiles.get(other.dataset.file)
+      return otherNote && sortNotes(note, otherNote) < 0
+    })
+    fileNameContainer.insertBefore(element, next ?? null)
   }
 
   /**
@@ -1708,7 +1730,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
   }
 
   /**
-   * Array comparison function that sorts array of files by pins then date
+   * Array comparison function that sorts notes by pins, then by the chosen sort order
    * @param {object} a - Array indice
    * @param {object} b - Array indice
    * @return {number} - Array sorting index
@@ -1716,12 +1738,19 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
   function sortNotes (a, b) {
     if (pinned.has(a.fileName) !== pinned.has(b.fileName)) {
       return pinned.has(a.fileName) ? -1 : 1
-    } else if (a.dateCode > b.dateCode) {
-      return -1
-    } else if (a.dateCode < b.dateCode) {
-      return 1
-    } else {
-      return 0
+    }
+
+    const byName = (a, b) => nameOrder.compare(a.name, b.name) || nameOrder.compare(a.fileName, b.fileName)
+
+    switch (sortOrder) {
+      case 'modifiedAsc':
+        return a.dateCode - b.dateCode
+      case 'nameAsc':
+        return byName(a, b)
+      case 'nameDesc':
+        return byName(b, a)
+      default:
+        return b.dateCode - a.dateCode
     }
   }
 })()

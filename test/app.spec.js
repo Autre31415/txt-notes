@@ -412,6 +412,43 @@ test('pins notes to the top of the list', async () => {
   await expect(note('renamed')).not.toHaveAttribute('data-pinned')
 })
 
+test('sorts notes by date or name', async () => {
+  await launch({ 'note10.txt': '', 'beta.txt': '', 'note2.txt': '' })
+  const list = page.locator('#fileNames li')
+  await app.evaluate(({ Menu }) => {
+    Menu.prototype.popup = function () { globalThis.sortMenu = this }
+  })
+
+  // the sort menu can't be driven, so its items are clicked directly
+  const sortBy = async label => {
+    await page.click('#sortButton')
+    await app.evaluate((_, label) => globalThis.sortMenu.items.find(item => item.label === label).click(), label)
+  }
+
+  await expect(list).toHaveText(['note10', 'beta', 'note2'])
+  await sortBy('Date Modified, Oldest First')
+  await expect(list).toHaveText(['note2', 'beta', 'note10'])
+
+  // saved notes move to where they now belong
+  await note('note2').click()
+  await page.locator('#fileEditor').fill('edited')
+  await page.click('#saveFile')
+  await expect(list).toHaveText(['beta', 'note10', 'note2'])
+
+  // names sort with numbers in order, keeping pinned notes on top
+  await sortBy('Name, A to Z')
+  await expect(list).toHaveText(['beta', 'note2', 'note10'])
+  await sortBy('Name, Z to A')
+  await expect(list).toHaveText(['note10', 'note2', 'beta'])
+  await contextMenu('beta', 'togglePin')
+  await expect(list).toHaveText(['beta', 'note10', 'note2'])
+
+  // the order is remembered across restarts
+  await app.close()
+  await start()
+  await expect(page.locator('#fileNames li')).toHaveText(['beta', 'note10', 'note2'])
+})
+
 test('adds dropped txt files as notes', async () => {
   await launch({ 'dropped.txt': 'already here' })
   const outside = path.join(dir, 'outside')
