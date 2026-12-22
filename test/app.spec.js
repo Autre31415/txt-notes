@@ -96,6 +96,20 @@ async function contextMenu (name, action) {
 }
 
 /**
+ * Click a toolbar button that pops up a native menu and wait for the menu
+ * @param {string} selector - Selector of the button
+ */
+async function openMenu (selector) {
+  // the native menu can't be driven, so keep it for its items to be clicked directly
+  await app.evaluate(({ Menu }) => {
+    globalThis.menu = null
+    Menu.prototype.popup = function () { globalThis.menu = this }
+  })
+  await page.click(selector)
+  await expect.poll(() => app.evaluate(() => !!globalThis.menu)).toBe(true)
+}
+
+/**
  * Read a note's contents from disk
  * @param {string} name - Note name without extension
  */
@@ -158,6 +172,7 @@ test('renames notes, allowing case changes but not duplicates', async () => {
 
   // escape cancels even after focus leaves the input
   await contextMenu('alpha', 'renameFile')
+  await expect(input).toBeVisible()
   await page.locator('#fileEditor').focus()
   await page.keyboard.press('Escape')
   await expect(input).toHaveCount(0)
@@ -663,14 +678,9 @@ test('pins notes to the top of the list', async () => {
 test('sorts notes by date or name', async () => {
   await launch({ 'note10.txt': '', 'beta.txt': '', 'note2.txt': '' })
   const list = page.locator('#fileNames li')
-  await app.evaluate(({ Menu }) => {
-    Menu.prototype.popup = function () { globalThis.sortMenu = this }
-  })
-
-  // the sort menu can't be driven, so its items are clicked directly
   const sortBy = async label => {
-    await page.click('#sortButton')
-    await app.evaluate((_, label) => globalThis.sortMenu.items.find(item => item.label === label).click(), label)
+    await openMenu('#sortButton')
+    await app.evaluate((_, label) => globalThis.menu.items.find(item => item.label === label).click(), label)
   }
 
   await expect(list).toHaveText(['note10', 'beta', 'note2'])
@@ -828,35 +838,33 @@ test('switches between saved notes folders', async () => {
   const other = path.join(dir, 'other')
   fs.mkdirSync(other)
   fs.writeFileSync(path.join(other, 'second.txt'), '')
-  await app.evaluate(({ dialog, Menu }, other) => {
+  await app.evaluate(({ dialog }, other) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [other] })
-    Menu.prototype.popup = function () { globalThis.folderMenu = this }
   }, other)
 
-  // the folder menu can't be driven, so its items are clicked directly
-  const openMenu = async () => {
-    await page.click('#changeBaseDir')
-    return app.evaluate(() => globalThis.folderMenu.items.filter(item => item.visible).map(item => item.label))
+  const folderMenu = async () => {
+    await openMenu('#changeBaseDir')
+    return app.evaluate(() => globalThis.menu.items.filter(item => item.visible).map(item => item.label))
   }
   const clickItem = (...indexes) => app.evaluate((_, indexes) => {
-    indexes.reduce((menu, i) => menu.items[i].submenu ?? menu.items[i], globalThis.folderMenu).click()
+    indexes.reduce((menu, i) => menu.items[i].submenu ?? menu.items[i], globalThis.menu).click()
   }, indexes)
 
   await note('first').click()
-  expect(await openMenu()).toEqual(['tmp', '', 'Add Folder…'])
+  expect(await folderMenu()).toEqual(['tmp', '', 'Add Folder…'])
   await clickItem(2)
   await expect(note('second')).toBeVisible()
   await expect(note('first')).toHaveCount(0)
 
   // each folder reopens its last note
   await note('second').click()
-  expect(await openMenu()).toEqual(['tmp', 'other', '', 'Add Folder…', 'Remove from List'])
+  expect(await folderMenu()).toEqual(['tmp', 'other', '', 'Add Folder…', 'Remove from List'])
   await clickItem(0)
   await expect(page.locator('nav h1')).toHaveText('first.txt')
 
-  await openMenu()
+  await folderMenu()
   await clickItem(4, 0)
-  expect(await openMenu()).toEqual(['tmp', '', 'Add Folder…'])
+  await expect.poll(folderMenu).toEqual(['tmp', '', 'Add Folder…'])
 })
 
 test('asks for a notes folder when the saved one is missing', async () => {

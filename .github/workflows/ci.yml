@@ -28,7 +28,8 @@ jobs:
       # ubuntu blocks the user namespaces electron's sandbox relies on
       - if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # the display resets whenever its last window closes unless told not to, which can stop the next app from launching
       - if: runner.os == 'Linux'
-        run: xvfb-run -a npm test
+        run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" npm test
       - if: runner.os != 'Linux'
         run: npm test
