@@ -30,7 +30,8 @@
     "!**/renovate.json",
     "!playwright.config.js",
     "!{test-results,playwright-report}/**",
-    "!{tmp,media}/**"
+    "!{tmp,media}/**",
+    "build/icon.png"
   ],
   "electronLanguages": [
     "en"

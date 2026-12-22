@@ -89,7 +89,7 @@ async function clickMenu (...labels) {
  */
 async function contextMenu (name, action) {
   // the native menu can't be driven, so send its message directly
-  await note(name).dispatchEvent('mousedown', { button: 2 })
+  await note(name).dispatchEvent('contextmenu')
   await app.evaluate(({ BrowserWindow }, action) => {
     BrowserWindow.getAllWindows()[0].webContents.send('ping', action)
   }, action)
@@ -162,6 +162,19 @@ test('renames notes, allowing case changes but not duplicates', async () => {
   await page.keyboard.press('Escape')
   await expect(input).toHaveCount(0)
 
+  // canceling or keeping the same name leaves the open note selected
+  const selected = page.locator('#fileNames .highlight')
+  await note('beta').click()
+  await contextMenu('alpha', 'renameFile')
+  await input.press('Escape')
+  await expect(selected).toHaveText(['beta'])
+  await contextMenu('beta', 'renameFile')
+  await input.press('Enter')
+  await expect(selected).toHaveText(['beta'])
+  await page.locator('#fileEditor').fill('edited')
+  await page.click('#saveFile')
+  await expect(page.locator('#fileNames li')).toHaveText(['beta', 'alpha'])
+
   await contextMenu('alpha', 'renameFile')
   await input.fill('BETA')
   expect(await input.evaluate(el => el.validationMessage)).toBe('This name matches another file')
@@ -193,11 +206,71 @@ test('lists markdown notes alongside text notes', async () => {
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('ping', 'newMarkdownFile'))
   await input.fill('plans')
   await input.press('Enter')
+  await expect(page.locator('nav h1')).toHaveText('plans.md') // adding has to finish before another can start
   await page.click('#addFile')
   await input.fill('list.md')
   await input.press('Enter')
   await expect(page.locator('li[data-file="list.md"][data-markdown]')).toBeVisible()
   expect(fs.readdirSync(notesDir).sort()).toEqual(['list.md', 'plans.md', 'todo.md', 'todo.txt'])
+})
+
+test('treats uppercase extensions like lowercase ones', async () => {
+  await launch({ 'todo.TXT': 'plain', 'list.MD': '- [ ] milk' })
+  const input = page.locator('.fileNameEdit')
+  const title = page.locator('nav h1')
+  await expect(page.locator('#fileNames li')).toHaveText(['todo', 'list'])
+
+  // the extension's case never shows
+  await note('todo').click()
+  await expect(title).toHaveText('todo.txt')
+  await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getTitle())).toMatch(/^todo\.txt — /)
+  await note('list').click()
+  await expect(title).toHaveText('list.md')
+  await expect(page.locator('#listMarks .checkbox')).toHaveCount(1)
+
+  // saving and keeping the same name leave the file name alone
+  await page.locator('#fileEditor').fill('- [x] milk')
+  await page.click('#saveFile')
+  await expect(note('list')).not.toHaveClass(/edited/)
+  await contextMenu('list', 'renameFile')
+  await input.press('Enter')
+  await expect(input).toHaveCount(0)
+  expect(fs.readdirSync(notesDir).sort()).toEqual(['list.MD', 'todo.TXT'])
+
+  // new names lowercase it
+  await contextMenu('list', 'renameFile')
+  await input.fill('groceries')
+  await input.press('Enter')
+  await expect(page.locator('li[data-file="groceries.md"][data-markdown]')).toBeVisible()
+  expect(fs.readdirSync(notesDir).sort()).toEqual(['groceries.md', 'todo.TXT'])
+  await expect(page.locator('#fileEditor')).toHaveValue('- [x] milk')
+})
+
+test('tells apart notes that only differ by the case of their extension', async () => {
+  await launch({ 'todo.txt': 'lower' })
+  test.skip(fs.existsSync(path.join(notesDir, 'todo.TXT')), 'Needs a case-sensitive drive')
+  const lower = page.locator('li[data-file="todo.txt"]')
+  const upper = page.locator('li[data-file="todo.TXT"]')
+  const title = page.locator('nav h1')
+
+  await expect(lower).toBeVisible()
+  fs.writeFileSync(path.join(notesDir, 'todo.TXT'), 'upper')
+  await page.click('#refreshButton')
+  await expect(upper).toHaveAttribute('data-extension', '.TXT')
+  await expect(lower).not.toHaveAttribute('data-extension')
+  await upper.click()
+  await expect(title).toHaveText('todo.TXT')
+  await expect(page.locator('#fileEditor')).toHaveValue('upper')
+
+  // the label goes away with the other note
+  await lower.click()
+  await expect(title).toHaveText('todo.txt')
+  await answerDialogs(1)
+  await page.click('#removeFile')
+  await expect(upper).not.toHaveAttribute('data-extension')
+  expect(fs.readdirSync(notesDir)).toEqual(['todo.TXT'])
+  await upper.click()
+  await expect(title).toHaveText('todo.txt')
 })
 
 test('edits lists and checklists in markdown notes', async () => {
@@ -254,7 +327,7 @@ test('deletes the selected note', async () => {
   await launch({ 'keep.txt': '', 'remove.txt': '' })
 
   await note('remove').click()
-  await note('keep').dispatchEvent('mousedown', { button: 2 })
+  await note('keep').dispatchEvent('contextmenu')
   await answerDialogs(1)
   await page.click('#removeFile')
 
@@ -293,6 +366,52 @@ test('searches note names and contents', async () => {
 
   await page.keyboard.press('Escape')
   await expect(page.locator('#fileNames li')).toHaveCount(3)
+
+  // adding a note from the context menu goes back to the full list
+  await search.fill('milk')
+  await expect(page.locator('#fileNames li')).toHaveCount(2)
+  await contextMenu('todo', 'newFile')
+  await page.locator('.fileNameEdit').fill('fresh')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#fileNames li')).toHaveText(['fresh', 'groceries', 'todo', 'other'])
+  await expect(search).toHaveValue('')
+})
+
+test('opens the context menu for the clicked note', async () => {
+  test.skip(process.platform !== 'darwin', 'Ctrl+click only opens the context menu on macOS')
+  await launch({ 'first.txt': '', 'second.txt': '' })
+  await app.evaluate(({ dialog, Menu }) => {
+    Menu.prototype.popup = function () { globalThis.contextMenu = this }
+    dialog.showMessageBox = async options => {
+      globalThis.message = options.message
+      return { response: 0 }
+    }
+  })
+  const deleteFrom = async (name, options) => {
+    await app.evaluate(() => { globalThis.contextMenu = null })
+    await note(name).click(options)
+    await expect.poll(() => app.evaluate(() => !!globalThis.contextMenu)).toBe(true)
+    await app.evaluate(() => globalThis.contextMenu.items.find(item => item.label === 'Delete').click())
+  }
+
+  await deleteFrom('first', { button: 'right' })
+  await expect.poll(() => app.evaluate(() => globalThis.message)).toBe('Are you sure you want to delete first.txt?')
+  await deleteFrom('second', { modifiers: ['Control'] })
+  await expect.poll(() => app.evaluate(() => globalThis.message)).toBe('Are you sure you want to delete second.txt?')
+})
+
+test('closes after the page crashes', async () => {
+  await launch({ 'note.txt': '' })
+  const closed = new Promise(resolve => app.once('close', resolve))
+
+  await app.evaluate(({ BrowserWindow }) => {
+    const [window] = BrowserWindow.getAllWindows()
+    window.webContents.once('render-process-gone', () => setTimeout(() => window.close()))
+    window.webContents.forcefullyCrashRenderer()
+  })
+
+  await closed
+  app = null
 })
 
 test('keeps search results in sync with changes to notes', async () => {
@@ -370,6 +489,135 @@ test('keeps UTF-16 notes UTF-16 when saving', async () => {
 
   await expect(note('wide')).not.toHaveClass(/edited/)
   expect(fs.readFileSync(path.join(notesDir, 'wide.txt'))).toEqual(utf16('héllo ✓'))
+})
+
+test('keeps older encodings and line endings when saving', async () => {
+  // € and é as windows-1252 bytes, which aren't valid utf8
+  const windows1252 = (...text) => Buffer.from(text.join(''), 'latin1')
+  await launch({ 'old.txt': windows1252('\x80 caf\xE9\r\ntwo') })
+  const editor = page.locator('#fileEditor')
+  const bytes = () => fs.readFileSync(path.join(notesDir, 'old.txt'))
+
+  await note('old').click()
+  await expect(editor).toHaveValue('€ café\ntwo')
+
+  // undoing an edit counts as unedited despite the line endings
+  await editor.fill('changed')
+  await editor.fill('€ café\ntwo')
+  await expect(note('old')).not.toHaveClass(/edited/)
+
+  await editor.fill('€ café\nthree')
+  await page.click('#saveFile')
+  await expect(note('old')).not.toHaveClass(/edited/)
+  expect(bytes()).toEqual(windows1252('\x80 caf\xE9\r\nthree'))
+
+  // characters the old encoding doesn't have switch the note to utf8
+  await editor.fill('café ✓\n')
+  await page.click('#saveFile')
+  await expect(note('old')).not.toHaveClass(/edited/)
+  expect(bytes().toString()).toBe('café ✓\r\n')
+})
+
+test('asks before saving over changes made outside of the app', async () => {
+  await launch({ 'shared.txt': 'before', 'other.txt': 'other' })
+  const editor = page.locator('#fileEditor')
+  await note('shared').click()
+  await editor.fill('mine')
+  fs.writeFileSync(path.join(notesDir, 'shared.txt'), 'theirs')
+
+  await answerDialogs(1) // cancel
+  await page.click('#saveFile')
+  await expect(note('shared')).toHaveClass(/edited/)
+  expect(readNote('shared')).toBe('theirs')
+
+  await answerDialogs(0) // overwrite
+  await page.click('#saveFile')
+  await expect(note('shared')).not.toHaveClass(/edited/)
+  expect(readNote('shared')).toBe('mine')
+
+  // the app's own saves don't count as outside changes
+  await answerDialogs(1)
+  await editor.fill('mine again')
+  await page.click('#saveFile')
+  await expect(note('shared')).not.toHaveClass(/edited/)
+  expect(readNote('shared')).toBe('mine again')
+})
+
+test('keeps edits when a save fails', async () => {
+  await launch({ 'locked.txt': 'before', 'other.txt': 'other' })
+  const editor = page.locator('#fileEditor')
+  await note('locked').click()
+  await editor.fill('edited')
+  fs.chmodSync(path.join(notesDir, 'locked.txt'), 0o444)
+
+  await app.evaluate(({ dialog }) => {
+    globalThis.messages = []
+    dialog.showMessageBox = async (...params) => {
+      globalThis.messages.push(params.at(-1).message)
+      return { response: 0 }
+    }
+  })
+  await page.click('#saveFile')
+  await expect.poll(() => app.evaluate(() => globalThis.messages)).toEqual(['Unable to save locked.txt.'])
+
+  // typing back to the text that failed to save is still an unsaved edit
+  await editor.fill('edited more')
+  await editor.fill('edited')
+  await expect(note('locked')).toHaveClass(/edited/)
+
+  // choosing to save on the way to another note or out of the app stays put when it fails
+  await note('other').click()
+  await expect.poll(() => app.evaluate(() => globalThis.messages.length)).toBe(3)
+  await expect(editor).toHaveValue('edited')
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close())
+  await expect.poll(() => app.evaluate(() => globalThis.messages.length)).toBe(5)
+  await expect(editor).toHaveValue('edited')
+
+  fs.chmodSync(path.join(notesDir, 'locked.txt'), 0o644) // Windows can't delete read-only files
+})
+
+test('never renames over a file outside of the list', async () => {
+  await launch({ 'note.txt': 'mine' })
+  const input = page.locator('.fileNameEdit')
+  fs.writeFileSync(path.join(notesDir, 'taken.txt'), 'theirs')
+
+  await contextMenu('note', 'renameFile')
+  await input.fill('taken')
+  await page.keyboard.press('Enter')
+  await expect.poll(() => input.evaluate(el => el.validationMessage)).toBe('This name matches another file')
+  expect(readNote('note')).toBe('mine')
+  expect(readNote('taken')).toBe('theirs')
+
+  // another name still works
+  await input.fill('free')
+  await page.keyboard.press('Enter')
+  await expect(note('free')).toBeVisible()
+  expect(readNote('free')).toBe('mine')
+})
+
+test('skips files that cannot be read', async () => {
+  test.skip(process.platform === 'win32', 'Windows needs special permission to create symlinks')
+  await launch({ 'good.txt': 'one' })
+  fs.symlinkSync(path.join(dir, 'missing.txt'), path.join(notesDir, 'broken.txt'))
+
+  await app.close()
+  await start()
+  await expect(page.locator('#fileNames li')).toHaveText(['good'])
+})
+
+test('only allows typing when a note is open', async () => {
+  await launch({ 'note.txt': 'one' })
+  const editor = page.locator('#fileEditor')
+
+  await editor.click()
+  await page.keyboard.type('lost')
+  await expect(editor).toHaveValue('')
+
+  await note('note').click()
+  await expect(editor).toBeEditable()
+  await answerDialogs(1)
+  await page.click('#removeFile')
+  await expect(editor).not.toBeEditable()
 })
 
 test('shows note names as text rather than HTML', async () => {
@@ -450,22 +698,23 @@ test('sorts notes by date or name', async () => {
 })
 
 test('adds dropped txt files as notes', async () => {
-  await launch({ 'dropped.txt': 'already here' })
+  await launch({ 'dropped.TXT': 'already here' })
   const outside = path.join(dir, 'outside')
   fs.mkdirSync(outside)
-  fs.writeFileSync(path.join(outside, 'dropped.txt'), 'from outside')
+  fs.writeFileSync(path.join(outside, 'dropped.TXT'), 'from outside')
   fs.writeFileSync(path.join(outside, 'image.png'), '')
   fs.mkdirSync(path.join(outside, 'folder.txt')) // a folder named like a note is skipped
 
   // drop real files through the devtools protocol so they carry their paths
   const cdp = await page.context().newCDPSession(page)
-  const data = { items: [], files: ['folder.txt', 'dropped.txt', 'image.png'].map(name => path.join(outside, name)), dragOperationsMask: 1 }
+  const data = { items: [], files: ['folder.txt', 'dropped.TXT', 'image.png'].map(name => path.join(outside, name)), dragOperationsMask: 1 }
   for (const type of ['dragEnter', 'dragOver', 'drop']) {
     await cdp.send('Input.dispatchDragEvent', { type, x: 100, y: 100, data })
   }
 
   await expect(page.locator('#fileNames li')).toHaveText(['dropped (2)', 'dropped'])
   await expect(page.locator('#fileEditor')).toHaveValue('from outside')
+  expect(fs.readdirSync(notesDir).sort()).toEqual(['dropped (2).txt', 'dropped.TXT'])
 })
 
 test('switches between light and dark appearance', async () => {

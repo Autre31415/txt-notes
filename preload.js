@@ -9,7 +9,6 @@ process.once('loaded', () => {
     elementIsFile: async (...params) => await ipc.invoke('elementIsFile', ...params),
     exitApp: async () => await ipc.invoke('exit'),
     exportNote: async (...params) => await ipc.invoke('exportNote', ...params),
-    fileExists: async (...params) => await ipc.invoke('fileExists', ...params),
     folderMenu: async (...params) => await ipc.invoke('folderMenu', ...params),
     sortMenu: async (...params) => await ipc.invoke('sortMenu', ...params),
     gatherNotes: async (...params) => await ipc.invoke('gatherNotes', ...params),

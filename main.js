@@ -1,5 +1,6 @@
 const path = require('path')
 const fs = require('fs/promises')
+const { isUtf8 } = require('buffer')
 const { spawn } = require('child_process')
 const teddy = require('teddy')
 const { app, BrowserWindow, clipboard, dialog, ipcMain: ipc, Menu, nativeTheme, shell } = require('electron')
@@ -53,6 +54,16 @@ let settingsSaved = Promise.resolve()
  */
 function pathExists (file) {
   return fs.access(file).then(() => true, () => false)
+}
+
+/**
+ * Lowercase a file name's extension
+ * @param {string} fileName - Name of the file
+ * @returns {string} - File name with a lowercase extension
+ */
+function lowerExtension (fileName) {
+  const { name, ext } = path.parse(fileName)
+  return name + ext.toLowerCase()
 }
 
 /**
@@ -196,31 +207,37 @@ ipc.handle('gatherNotes', async (event, baseDir) => {
   }
 
   const cachedMap = notesCache.get(baseDir) || new Map()
-  const txtFileNames = (await fs.readdir(baseDir)).filter(fileName => ['.txt', '.md'].includes(path.extname(fileName)))
+  const txtFileNames = (await fs.readdir(baseDir)).filter(fileName => /\.(txt|md)$/i.test(path.extname(fileName)))
 
   // read all txt and md files in chosen directory in parallel
   const results = await Promise.all(txtFileNames.map(async fileName => {
-    const filePath = path.join(baseDir, fileName)
-    const stats = await fs.stat(filePath)
+    try {
+      const filePath = path.join(baseDir, fileName)
+      const stats = await fs.stat(filePath)
 
-    // skip anything that isn't a regular file (e.g. a folder named .txt)
-    if (!stats.isFile()) {
+      // skip anything that isn't a regular file (e.g. a folder named .txt)
+      if (!stats.isFile()) {
+        return null
+      }
+
+      const { mtimeMs } = stats
+      const cachedNote = cachedMap.get(fileName)
+
+      // reuse cached content when the file hasn't changed since it was last read
+      if (cachedNote && cachedNote.dateCode === mtimeMs) {
+        return cachedNote
+      }
+
+      return {
+        fileName,
+        name: path.parse(fileName).name, // file name without extension
+        dateCode: mtimeMs,
+        content: await readNote(filePath)
+      }
+    } catch {
+      // skip files that can't be read
+      // TODO: consider implementing warnings for these
       return null
-    }
-
-    const { mtimeMs } = stats
-    const cachedNote = cachedMap.get(fileName)
-
-    // reuse cached content when the file hasn't changed since it was last read
-    if (cachedNote && cachedNote.dateCode === mtimeMs) {
-      return cachedNote
-    }
-
-    return {
-      fileName,
-      name: path.parse(fileName).name, // file name without extension
-      dateCode: mtimeMs,
-      content: await readNote(filePath)
     }
   }))
 
@@ -235,19 +252,43 @@ ipc.handle('addNote', async (event, baseDir, newFileName) => {
   await fs.appendFile(path.join(baseDir, newFileName), '')
 })
 
-// update file contents, keeping the encoding the file already uses
-ipc.handle('updateNote', async (event, baseDir, fileName, content) => {
+// update note contents and return the new modified time or null if it wasn't saved
+ipc.handle('updateNote', async (event, baseDir, fileName, content, original, displayName) => {
   const filePath = path.join(baseDir, fileName)
-  let encoding = 'utf8'
 
   try {
-    const handle = await fs.open(filePath, 'r')
-    const { buffer, bytesRead } = await handle.read(Buffer.alloc(3), 0, 3, 0)
-    await handle.close()
-    encoding = detectEncoding(buffer.subarray(0, bytesRead))
-  } catch {} // a missing file is written as utf8
+    let existing
+    try {
+      existing = decodeNote(await fs.readFile(filePath))
+    } catch (err) {
+      // a missing file is created
+      if (err.code !== 'ENOENT') {
+        throw err
+      }
+    }
 
-  await fs.writeFile(filePath, encodeNote(content, encoding))
+    // ask before replacing changes the editor never showed
+    if (existing && ![original, content].includes(existing.content)) {
+      const result = await dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        buttons: ['Overwrite', 'Cancel'],
+        message: `${displayName} was changed outside of the app.`,
+        detail: 'Saving will overwrite those changes.',
+        defaultId: 1
+      })
+
+      // 0 means overwrite
+      if (result.response !== 0) {
+        return null
+      }
+    }
+
+    await fs.writeFile(filePath, encodeNote(content, existing?.encoding, existing?.lineEnding))
+    return (await fs.stat(filePath)).mtimeMs
+  } catch (err) {
+    await dialog.showMessageBox(mainWindow, { type: 'error', message: `Unable to save ${displayName}.`, detail: err.message })
+    return null
+  }
 })
 
 // update window title to include file name
@@ -284,10 +325,11 @@ ipc.handle('importNote', async (event, baseDir, filePath) => {
     return base
   }
 
-  // number the copy if a note with that name already exists
-  let fileName = base
-  for (let i = 2; await pathExists(path.join(baseDir, fileName)); i++) {
-    fileName = `${name} (${i})${ext}`
+  // number the copy if a note with that name already exists in any case
+  const taken = new Set((await fs.readdir(baseDir)).map(file => file.toLowerCase()))
+  let fileName = lowerExtension(base)
+  for (let i = 2; taken.has(fileName.toLowerCase()) || await pathExists(path.join(baseDir, fileName)); i++) {
+    fileName = lowerExtension(`${name} (${i})${ext}`)
   }
 
   await fs.copyFile(filePath, path.join(baseDir, fileName))
@@ -302,11 +344,11 @@ ipc.handle('showInFolder', (event, baseDir, fileName) => {
 // save a copy of a note under a name and location the user picks
 ipc.handle('exportNote', async (event, baseDir, fileName) => {
   const result = await dialog.showSaveDialog(mainWindow, {
-    defaultPath: path.join(app.getPath('documents'), fileName),
+    defaultPath: path.join(app.getPath('documents'), lowerExtension(fileName)),
     filters: [
       { name: 'Text', extensions: ['txt'] },
       { name: 'Markdown', extensions: ['md'] }
-    ].sort(filter => filter.extensions.includes(path.extname(fileName).slice(1)) ? -1 : 0) // the note's own format first
+    ].sort(filter => filter.extensions.includes(path.extname(fileName).slice(1).toLowerCase()) ? -1 : 0) // the note's own format first
   })
 
   if (!result.canceled && result.filePath) {
@@ -321,11 +363,6 @@ ipc.handle('writeClipboard', (event, data) => {
 
 // handle updating settings
 ipc.on('storeSet', (event, key, value) => saveSetting(key, value))
-
-// handle checking if a file exists
-ipc.handle('fileExists', async (event, file) => {
-  return pathExists(file)
-})
 
 // handle close confirmation dialog
 ipc.handle('confirmClose', async (event, fileName) => {
@@ -353,11 +390,11 @@ ipc.handle('confirmNavigateAway', async (event, fileName) => {
 })
 
 // handle file deletion confirmation dialog
-ipc.handle('removeHandler', async (event, baseDir, fileName) => {
+ipc.handle('removeHandler', async (event, baseDir, fileName, displayName) => {
   const result = await dialog.showMessageBox({
     type: 'question',
     buttons: ['No', 'Yes'],
-    message: `Are you sure you want to delete ${fileName}?`
+    message: `Are you sure you want to delete ${displayName}?`
   })
 
   // 1 means yes
@@ -370,15 +407,24 @@ ipc.handle('removeHandler', async (event, baseDir, fileName) => {
   return false
 })
 
-// rename a note and set last modified time
+// rename a note and set last modified time, or return false if another file has the name
 ipc.handle('renameHandler', async (event, baseDir, oldFileName, newFileName, nowTime) => {
   const date = new Date(nowTime)
+  const oldPath = path.join(baseDir, oldFileName)
+  const newPath = path.join(baseDir, newFileName)
+
+  // renaming replaces any file in the way, though a case change can find the note itself
+  const [note, existing] = await Promise.all([oldPath, newPath].map(file => fs.lstat(file, { bigint: true }).catch(() => null)))
+  if (existing && existing.ino !== note?.ino) {
+    return false
+  }
 
   // rename the file itself
-  await fs.rename(path.join(baseDir, oldFileName), path.join(baseDir, newFileName))
+  await fs.rename(oldPath, newPath)
 
   // update file modified time
-  await fs.utimes(path.join(baseDir, newFileName), date, date)
+  await fs.utimes(newPath, date, date)
+  return true
 })
 
 // handle directory picker dialog
@@ -453,10 +499,22 @@ const BOMS = {
   utf16be: Buffer.from([0xFE, 0xFF])
 }
 
+// text decoder labels by encoding
+const decoders = {
+  utf8: 'utf-8',
+  utf8bom: 'utf-8',
+  utf16le: 'utf-16le',
+  utf16be: 'utf-16be',
+  windows1252: 'windows-1252'
+}
+
+// every windows-1252 character, positioned by its byte value
+const windows1252 = new TextDecoder('windows-1252').decode(Uint8Array.from({ length: 256 }, (_, i) => i))
+
 /**
- * Work out a note's encoding from its first bytes, defaulting to utf8
- * @param {Buffer} buffer - Start of the file
- * @returns {string} - One of utf8, utf8bom, utf16le, utf16be
+ * Work out a note's encoding from its byte order mark, or whether it's valid utf8 without one
+ * @param {Buffer} buffer - File contents
+ * @returns {string} - One of utf8, utf8bom, utf16le, utf16be, windows1252
  */
 function detectEncoding (buffer) {
   for (const [encoding, bom] of Object.entries(BOMS)) {
@@ -465,39 +523,61 @@ function detectEncoding (buffer) {
     }
   }
 
-  return 'utf8'
+  // windows-1252 gives every byte a character, so text in any older encoding survives a save
+  return isUtf8(buffer) ? 'utf8' : 'windows1252'
 }
 
 /**
- * Read a note as text, decoding UTF-16 and stripping any byte order mark
+ * Decode a note, stripping any byte order mark and normalizing line endings the way the editor does
+ * @param {Buffer} buffer - File contents
+ * @returns {object} - Note content, with the encoding and line ending to save it with
+ */
+function decodeNote (buffer) {
+  const encoding = detectEncoding(buffer)
+  const text = new TextDecoder(decoders[encoding]).decode(buffer.subarray(BOMS[encoding]?.length ?? 0))
+
+  return {
+    content: text.replace(/\r\n?/g, '\n'),
+    encoding,
+    lineEnding: /\r\n?|\n/.exec(text)?.[0] // the first one speaks for the file
+  }
+}
+
+/**
+ * Read a note as text
  * @param {string} filePath - Path to the note
  * @returns {string} - Note content
  */
 async function readNote (filePath) {
-  const buffer = await fs.readFile(filePath)
-  const encoding = detectEncoding(buffer)
-  const body = buffer.subarray(encoding === 'utf8' ? 0 : BOMS[encoding].length)
-  const decoder = encoding === 'utf16le' || encoding === 'utf16be' ? encoding.replace('utf16', 'utf-16') : 'utf-8'
-
-  return new TextDecoder(decoder).decode(body)
+  return decodeNote(await fs.readFile(filePath)).content
 }
 
 /**
- * Encode note content for writing in a given encoding, restoring its byte order mark
+ * Encode note content for writing, restoring its byte order mark and line endings
  * @param {string} content - Note content
- * @param {string} encoding - One of utf8, utf8bom, utf16le, utf16be
+ * @param {string} encoding - One of utf8, utf8bom, utf16le, utf16be, windows1252
+ * @param {string} lineEnding - Line ending to write
  * @returns {Buffer} - Bytes to write
  */
-function encodeNote (content, encoding) {
+function encodeNote (content, encoding = 'utf8', lineEnding = '\n') {
+  const text = content.replaceAll('\n', lineEnding)
+
   if (encoding === 'utf16le') {
-    return Buffer.concat([BOMS.utf16le, Buffer.from(content, 'utf16le')])
+    return Buffer.concat([BOMS.utf16le, Buffer.from(text, 'utf16le')])
   } else if (encoding === 'utf16be') {
-    return Buffer.concat([BOMS.utf16be, Buffer.from(content, 'utf16le').swap16()])
+    return Buffer.concat([BOMS.utf16be, Buffer.from(text, 'utf16le').swap16()])
   } else if (encoding === 'utf8bom') {
-    return Buffer.concat([BOMS.utf8bom, Buffer.from(content, 'utf8')])
+    return Buffer.concat([BOMS.utf8bom, Buffer.from(text, 'utf8')])
+  } else if (encoding === 'windows1252') {
+    const bytes = Array.from(text, character => windows1252.indexOf(character))
+
+    // characters windows-1252 doesn't have need utf8
+    if (!bytes.includes(-1)) {
+      return Buffer.from(bytes)
+    }
   }
 
-  return Buffer.from(content, 'utf8')
+  return Buffer.from(text, 'utf8')
 }
 
 /**
@@ -678,6 +758,11 @@ async function createWindow () {
 
   // inform renderer of close event
   mainWindow.on('close', event => {
+    // a crashed page can't answer, so let the window close
+    if (mainWindow.webContents.isCrashed()) {
+      return
+    }
+
     event.preventDefault()
     mainWindow.webContents.send('ping', 'confirmClose')
   })
