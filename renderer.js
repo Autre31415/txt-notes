@@ -69,8 +69,14 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
   // map of txt files in watched folder, keyed by file name
   let txtFiles = new Map()
 
+  // file names of notes that only differ by the case of their extension
+  let lookalikes = new Set()
+
   // file names of notes pinned to the top of the list
   let pinned = new Set()
+
+  // rename in progress, if any
+  let renaming
 
   // pull the baseDir from the store
   baseDir = await electron.storeGet('baseDir')
@@ -80,6 +86,9 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
   if (baseDir && !folders.includes(baseDir)) {
     folders.unshift(baseDir)
   }
+
+  // pinned notes in each notes folder
+  const pinnedNotes = await electron.storeGet('pinnedNotes') || {}
 
   // last opened note in each notes folder
   const lastFiles = await electron.storeGet('lastFiles') || {}
@@ -146,19 +155,20 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
         }
         break
       case 'newFile':
-        addHandler()
+        await addHandler()
         break
       case 'newMarkdownFile':
-        addHandler('.md')
+        await addHandler('.md')
         break
       case 'renameFile':
         // spin up a save confirmation if the file to be renamed has unsaved changed
         if (currentFile && currentFile.edited) {
-          const result = await electron.confirmNavigateAway(currentFile.name)
+          const result = await electron.confirmNavigateAway(displayName(currentFile.name))
 
           if (result.response === 0) { // yes
-            await saveFile()
-            renameFileHandler()
+            if (await saveFile()) {
+              renameFileHandler()
+            }
           } else if (result.response === 2) { // cancel
             return false
           } else { // no
@@ -195,7 +205,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     constructor (file) {
       this.element = file
       this.name = file.dataset.file
-      this.markdown = this.name.endsWith('.md') // markdown notes get the list editing features
+      this.markdown = isMarkdown(this.name) // markdown notes get the list editing features
       const note = txtFiles.get(this.name)
       this.content = note.content
       this.modifyDate = note.dateCode
@@ -262,8 +272,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
 
         // add file button
         case 'addFile':
-          await clearSearch()
-          addHandler()
+          await addHandler()
           break
 
         // remove file button
@@ -312,10 +321,8 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
 
   window.addEventListener('resize', fitColumns)
 
-  window.addEventListener('mousedown', async event => {
-    if (event.button === 2) {
-      await electron.elementIsFile(elementIsFile(event.target), elementIsFileList(event.target), event.target.hasAttribute('data-pinned'))
-    }
+  window.addEventListener('contextmenu', async event => {
+    await electron.elementIsFile(elementIsFile(event.target), elementIsFileList(event.target), event.target.hasAttribute('data-pinned'))
   })
 
   // find highlights wait for a pause in typing, since laying out a very long note's text for them is slow
@@ -382,17 +389,16 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     main.innerHTML = ''
     rightClickCache = null
 
-    // kick back to directory picker form if base directory doesn't exist
-    if (!await electron.fileExists(baseDir)) {
+    // pins are needed first since they affect sorting
+    pinned = new Set(pinnedNotes[baseDir])
+
+    // build list of notes in base directory, or kick back to directory picker form if it can't be read
+    try {
+      txtFiles = await gatherNotes()
+    } catch {
       await startAppBaseForm()
       return
     }
-
-    // pins are needed first since they affect sorting
-    pinned = new Set((await electron.storeGet('pinnedNotes') || {})[baseDir])
-
-    // build list of notes in base directory
-    txtFiles = await gatherNotes()
 
     // render template with the list of notes
     model.txtFiles = listModel(Array.from(txtFiles.values()))
@@ -419,6 +425,8 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     findCount = document.getElementById('findCount')
     findHighlights = document.getElementById('findHighlights')
     listMarks = document.getElementById('listMarks')
+
+    labelLookalikes()
 
     listWidth = parseInt(await electron.storeGet('columnSize')) || 200
     fitColumns()
@@ -497,13 +505,12 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
 
       // spin up a save confirmation if a file is being edited
       if (currentFile && currentFile.edited) {
-        const result = await electron.confirmNavigateAway(currentFile.name)
+        const result = await electron.confirmNavigateAway(displayName(currentFile.name))
 
-        if (result.response === 0) { // yes
-          await saveFile()
+        if (result.response === 0 && await saveFile()) { // yes
           clearSelection()
           await reloadFileList(searchFiles)
-        } else if (result.response === 2) { // cancel
+        } else if (result.response !== 1) { // cancel, or the save didn't go through
           await clearSearch()
           return false
         } else { // no
@@ -522,7 +529,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
    * Event handler for add file button or context menu item
    * @param {string} extension - Extension of the new file, unless one is typed
    */
-  function addHandler (extension = '.txt') {
+  async function addHandler (extension = '.txt') {
     // track if a file name input already exists and disable the button if so
     if (addingFile) {
       return
@@ -530,6 +537,10 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
 
     // set app state to adding mode
     addingFile = true
+
+    // start from the full list with no rename in progress
+    cancelNameEdit?.()
+    await clearSearch()
 
     // prevent files from being selected while a new one is being generated
     lockSelection = true
@@ -643,11 +654,12 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
       // bring up save dialog when navigating away from edited file
       if (currentFile && currentFile.edited) {
         // spin up confirmation dialog
-        const result = await electron.confirmNavigateAway(currentFile.name)
+        const result = await electron.confirmNavigateAway(displayName(currentFile.name))
 
         if (result.response === 0) { // yes
-          await saveFile()
-          await fileSelection()
+          if (await saveFile()) {
+            await fileSelection()
+          }
         } else if (result.response === 2) { // cancel
           return false
         } else { // no
@@ -680,12 +692,12 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
 
       // populate text editor with file content
       fileViewer.value = currentFile.content
+      fileViewer.readOnly = false
       updateFind()
       showListMarks()
 
       // update window title
-      await electron.updateTitle(currentFile.name)
-      noteTitle.textContent = currentFile.name
+      showTitle()
     }
   }
 
@@ -714,11 +726,11 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     currentFile = null
     lastModified.innerHTML = ''
     fileViewer.value = ''
+    fileViewer.readOnly = true // typing needs a note to go to
     showListMarks()
 
     // reset the app title to the app name
-    noteTitle.textContent = 'txt-notes'
-    electron.updateTitle()
+    showTitle()
 
     closeFind()
   }
@@ -1089,12 +1101,13 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
   async function removeHandler (elementToDelete) {
     if (elementToDelete) {
       const selectedFileName = elementToDelete.dataset.file
-      const result = await electron.removeHandler(baseDir, selectedFileName)
+      const result = await electron.removeHandler(baseDir, selectedFileName, displayName(selectedFileName))
 
       // invoke returns true if deleted
       if (result) {
         removeNote(selectedFileName)
         elementToDelete.remove()
+        labelLookalikes()
       }
     }
   }
@@ -1118,7 +1131,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     }
 
     event.preventDefault()
-    const files = [...event.dataTransfer.files].filter(file => /\.(txt|md)$/.test(file.name))
+    const files = [...event.dataTransfer.files].filter(file => /\.(txt|md)$/i.test(file.name))
 
     // notes can only be added from the main view while no file name is being edited
     if (!fileNameContainer || lockSelection || !files.length) {
@@ -1164,10 +1177,12 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
 
     // spin up a save confirmation if a file is being edited
     if (currentFile && currentFile.edited) {
-      const confirmation = await electron.confirmNavigateAway(currentFile.name)
+      const confirmation = await electron.confirmNavigateAway(displayName(currentFile.name))
 
       if (confirmation.response === 0) { // yes
-        await saveFile()
+        if (!await saveFile()) {
+          return
+        }
       } else if (confirmation.response === 2) { // cancel
         return
       }
@@ -1206,8 +1221,8 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     const oldName = element.textContent
     const oldFileName = element.dataset.file
 
-    // renaming only changes the name, the extension stays the same
-    const extension = oldFileName.slice(oldName.length)
+    // renaming keeps the note's type, with the extension in lowercase
+    const extension = isMarkdown(oldFileName) ? '.md' : '.txt'
 
     // create an input populated with the current file name and give it focus
     const fileRenameInput = document.createElement('input')
@@ -1244,13 +1259,25 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
       const key = event.key
       const newFileName = event.target.value + extension
 
+      // nothing to do when the name hasn't changed
+      if (key === 'Enter' && event.target.value === oldName) {
+        escapeEdit()
+        return
+      }
+
       if (key === 'Enter' && event.target.checkValidity()) {
         const nowTime = Date.now()
 
+        // the name can match a file that isn't in the list
+        renaming = electron.renameHandler(baseDir, oldFileName, newFileName, nowTime)
+        if (!await renaming) {
+          event.target.setCustomValidity('This name matches another file')
+          event.target.reportValidity()
+          return
+        }
+
         // update note in the list
         renameNote(oldFileName, newFileName, nowTime)
-
-        await electron.renameHandler(baseDir, oldFileName, newFileName, nowTime)
 
         // remove the old file element
         element.remove()
@@ -1309,12 +1336,21 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
     function escapeEdit () {
       fileRenameInput.remove()
       element.textContent = oldName
-      element.classList.add('highlight')
+      element.classList.toggle('highlight', element === currentFile?.element)
       fileNameContainer.classList.remove('renaming')
       main.removeEventListener('click', clickAwayRename)
       lockSelection = false
       cancelNameEdit = null
     }
+  }
+
+  /**
+   * Whether a file is a markdown note
+   * @param {string} fileName - Name of the file
+   * @returns {boolean} - If it has a markdown extension
+   */
+  function isMarkdown (fileName) {
+    return /\.md$/i.test(fileName)
   }
 
   /**
@@ -1410,6 +1446,9 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
    * Event handler for closing out the app
    */
   async function confirmClose () {
+    // let a rename finish so the note's pin follows it
+    await renaming?.catch(() => {})
+
     if (currentFile) {
       // exit without intervention when no files are edited and unsaved
       if (!currentFile.edited) {
@@ -1417,11 +1456,12 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
       }
 
       // tell the main process to spin up a confirmation dialog
-      const result = await electron.confirmClose(currentFile.name)
+      const result = await electron.confirmClose(displayName(currentFile.name))
 
       if (result.response === 0) { // yes
-        await saveFile()
-        await electron.exitApp()
+        if (await saveFile()) {
+          await electron.exitApp()
+        }
       } else if (result.response === 2) { // cancel
         return false
       } else { // no
@@ -1531,8 +1571,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
   /**
    * Save pins for the current directory to the store
    */
-  async function savePins () {
-    const pinnedNotes = await electron.storeGet('pinnedNotes') || {}
+  function savePins () {
     pinnedNotes[baseDir] = [...pinned]
     electron.storeSet('pinnedNotes', pinnedNotes)
   }
@@ -1613,35 +1652,41 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
       // the note's text may have changed
       updateFind(true)
     }
+
+    labelLookalikes()
   }
 
   /**
    * Save changes to file
+   * @returns {boolean} - Whether the file was saved
    */
   async function saveFile () {
-    // recreate the file if it was deleted outside of the app while being edited
-    if (!txtFiles.has(currentFile.name)) {
-      await electron.updateNote(baseDir, currentFile.name, fileViewer.value)
-      await addNote(currentFile.name)
+    const content = fileViewer.value
+    const savedDate = await electron.updateNote(baseDir, currentFile.name, content, currentFile.content, displayName(currentFile.name))
+
+    // the save failed or was canceled, so the edits are still unsaved
+    if (!savedDate) {
+      return false
     }
 
+    // a note deleted outside of the app while being edited is back on the list
+    await addNote(currentFile.name)
+
     // set in memory file content
-    currentFile.setContent(fileViewer.value)
+    currentFile.setContent(content)
 
     // update last modified date
-    currentFile.setModifyDate(Date.now())
-
-    // write new file data
-    await electron.updateNote(baseDir, currentFile.name, fileViewer.value)
+    currentFile.setModifyDate(savedDate)
 
     placeNote(currentFile.element)
 
     // update last modified time in ui
     updateLastModified()
 
-    // remove edited status
-    currentFile.setEdited(false)
-    currentFile.element.classList.remove('edited')
+    // remove edited status, unless there was more typing during the save
+    currentFile.setEdited(fileViewer.value !== content)
+    currentFile.element.classList.toggle('edited', currentFile.edited)
+    return true
   }
 
   /**
@@ -1656,6 +1701,55 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
       return otherNote && sortNotes(note, otherNote) < 0
     })
     fileNameContainer.insertBefore(element, next ?? null)
+    labelLookalikes()
+  }
+
+  /**
+   * Lowercase a file name's extension
+   * @param {string} fileName - Name of the file
+   * @returns {string} - File name with a lowercase extension
+   */
+  function lowerExtension (fileName) {
+    return fileName.replace(/\.[^.]+$/, extension => extension.toLowerCase())
+  }
+
+  /**
+   * File name to show the user, which hides the extension's case unless it's needed to tell notes apart
+   * @param {string} fileName - Name of the file
+   * @returns {string} - File name to show
+   */
+  function displayName (fileName) {
+    return lookalikes.has(fileName) ? fileName : lowerExtension(fileName)
+  }
+
+  /**
+   * Show the real extension of notes that would otherwise look the same as another
+   */
+  function labelLookalikes () {
+    const groups = Map.groupBy(txtFiles.keys(), lowerExtension)
+    lookalikes = new Set([...groups.values()].filter(group => group.length > 1).flat())
+
+    for (const element of fileNameContainer.querySelectorAll('li[data-file]')) {
+      const { file } = element.dataset
+
+      // a lowercase extension is what the list already implies
+      if (displayName(file) !== lowerExtension(file)) {
+        element.dataset.extension = file.slice(file.lastIndexOf('.'))
+      } else {
+        delete element.dataset.extension
+      }
+    }
+
+    showTitle()
+  }
+
+  /**
+   * Show the open note's name in the title bar, or the app name when there isn't one
+   */
+  function showTitle () {
+    const title = currentFile && displayName(currentFile.name)
+    noteTitle.textContent = title ?? 'txt-notes'
+    electron.updateTitle(title)
   }
 
   /**
@@ -1664,7 +1758,7 @@ import Split from './node_modules/split-grid/dist/split-grid.mjs'
    * @returns {array} - Names and pin states of the notes
    */
   function listModel (notes) {
-    return notes.map(note => ({ name: note.name, fileName: note.fileName, pinned: pinned.has(note.fileName), markdown: note.fileName.endsWith('.md') }))
+    return notes.map(note => ({ name: note.name, fileName: note.fileName, pinned: pinned.has(note.fileName), markdown: isMarkdown(note.fileName) }))
   }
 
   /**

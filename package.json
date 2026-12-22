@@ -1,6 +1,6 @@
 {
   "name": "txt-notes",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "A no frills note taking app that works with txt and md files.",
   "main": "main.js",
   "desktopName": "txt-notes.desktop",
@@ -10,12 +10,12 @@
     "electron-context-menu": "5.1.0",
     "electron-window-state": "5.0.3",
     "split-grid": "1.0.11",
-    "teddy": "2.3.5"
+    "teddy": "2.3.7"
   },
   "devDependencies": {
     "@electron/asar": "4.3.4",
-    "@playwright/test": "1.65.2",
-    "electron": "45.7.0",
+    "@playwright/test": "1.66.1",
+    "electron": "45.8.2",
     "electron-builder": "26.18.0",
     "standard": "17.1.2",
     "stylelint": "18.2.0",
@@ -26,7 +26,7 @@
     "start-fresh": "electron . --fresh",
     "build": "node build/build.js",
     "build-self": "node build/build.js self",
-    "build-lin": "node build/build.js linux",
+    "build-linux": "node build/build.js linux",
     "build-mac": "node build/build.js mac",
     "build-win": "node build/build.js win",
     "unpack-mac": "rm -rf asar-unpack && asar extract dist/mac/*.app/Contents/Resources/app.asar ./asar-unpack",

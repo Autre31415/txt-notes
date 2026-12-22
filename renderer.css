@@ -471,6 +471,12 @@ ul li[data-markdown]::after {
   color: var(--muted);
 }
 
+/* as do notes that only differ by the case of their extension */
+ul li[data-extension]::after {
+  content: attr(data-extension);
+  color: var(--muted);
+}
+
 /* and keep it beside the name while it's being typed, with the input's border evenly inset
    so the typed name lines up with the names around it */
 ul li:has(> .fileNameEdit) {

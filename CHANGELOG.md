@@ -1,6 +1,25 @@
 # txt-notes Changelog
 
-## 0.5.1 (12/09/2026)
+## 0.5.2 (12/22/2026)
+
+- Added a warning before saving over changes made to a note outside of the app.
+- Added an error message when a note can't be saved.
+- Added support for notes with uppercase file extensions.
+- Fixed a bug where any unreadable file in the notes folder would leave the note list blank.
+- Fixed a bug where renaming a note could overwrite a file that wasn't in the note list.
+- Fixed a bug where special characters in notes that aren't Unicode would display incorrectly and be lost when saved.
+- Fixed a bug where saving a note would change its line endings.
+- Fixed a bug where a note could appear saved after saving it failed.
+- Fixed a bug where text typed with no note open would be lost.
+- Fixed a bug where opening the context menu with Ctrl+click on macOS could act on the wrong note.
+- Fixed a bug where confirming a rename without changing the name would deselect the note and could duplicate it in the list.
+- Fixed a bug where canceling a rename could make multiple notes appear to be selected.
+- Fixed a bug where adding a note from the context menu while searching would show every note without clearing the search.
+- Fixed a bug where the app icon was missing from the first-run folder picker screen.
+- Fixed a bug where the window couldn't be closed after a crash.
+- Updated dependencies.
+
+## 0.5.1 (12/10/2026)
 
 - Added a sort button to order notes by date modified or name, in ascending or descending order.
 - Improved the look of the app icon in macOS.

@@ -49,14 +49,25 @@ npm ci
 
 Then:
 
-To build package zips use:
+To do a quick build for your current OS and architecture use:
 
 ```bash
-npm run pack
+npm run build-self
 ```
 
-To build full distributions use:
+To build full distributions for every OS use:
 
 ```bash
-npm run dist
+npm run build
+```
+
+Or for a single OS use `npm run build-linux`, `npm run build-mac`, or `npm run build-win`.
+
+## Test
+
+After installing dependencies with `npm ci`, download Electron and run the linter and tests with:
+
+```bash
+npx install-electron
+npm test
 ```
