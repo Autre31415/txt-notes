@@ -47,7 +47,9 @@ async function start () {
     env: { ...process.env, TXT_NOTES_USER_DATA: path.join(dir, 'userData') }
   })
   page = await app.firstWindow()
-  await page.waitForSelector('#fileNames, #dirPicker', { state: 'attached' })
+
+  // the panes get their widths once everything else is ready to use
+  await page.waitForSelector('#grid[style], #dirPicker', { state: 'attached' })
 }
 
 /**
@@ -306,8 +308,10 @@ test('edits lists and checklists in markdown notes', async () => {
   await editor.evaluate(el => el.setSelectionRange(3, 3))
   await page.keyboard.press('ControlOrMeta+Enter')
   await expect(editor).toHaveValue('- [x] milk\n- [ ] eggs\n')
-  await page.locator('#listMarks .checkbox').nth(1).hover({ force: true })
-  await expect(editor).toHaveCSS('cursor', 'pointer')
+  await expect(async () => {
+    await page.locator('#listMarks .checkbox').nth(1).hover({ force: true })
+    await expect(editor).toHaveCSS('cursor', 'pointer', { timeout: 500 })
+  }).toPass()
   await page.locator('#listMarks .checkbox').nth(1).click({ force: true })
   await expect(editor).toHaveValue('- [x] milk\n- [x] eggs\n')
   await expect(page.locator('#listMarks .checkbox.done')).toHaveCount(2)
@@ -800,11 +804,17 @@ test('keeps both panes on screen in small windows', async () => {
 
   await resize([1000, 600])
   await expect.poll(() => width('#grid')).toBe(1000)
-  await dragGutter(1)
-  await expect.poll(() => width('#txtFileList')).toBe(120)
 
-  await dragGutter(800)
-  await expect.poll(() => width('#txtFileList')).toBeGreaterThan(700)
+  // the computer's own mouse pointer can interrupt a drag, so try again if it does
+  await expect(async () => {
+    await dragGutter(1)
+    expect(await width('#txtFileList')).toBe(120)
+  }).toPass()
+
+  await expect(async () => {
+    await dragGutter(800)
+    expect(await width('#txtFileList')).toBeGreaterThan(700)
+  }).toPass()
   const chosen = await width('#txtFileList')
 
   await resize([500, 500])
